@@ -270,8 +270,8 @@ def get_game_data(game_id):
         return response.json()
 
     return {}
-@st.cache_data(ttl=1800)
-def get_player_stats(player_id):
+@st.cache_data(ttl=21600, show_spinner=False)
+def _get_player_stats_cached(player_id, stats_date):
     url = f"https://api-web.nhle.com/v1/player/{player_id}/landing"
 
     for attempt in range(5):
@@ -290,12 +290,20 @@ def get_player_stats(player_id):
             if attempt < 4:
                 time.sleep(2 * (attempt + 1))
                 continue
-            return {}
+            raise
 
-    return {}
+    raise requests.RequestException("Player stats unavailable after retries")
 
 
-@st.cache_data(ttl=3600)
+def get_player_stats(player_id, stats_date):
+    # Failed requests must not poison the longer successful-data cache.
+    try:
+        return _get_player_stats_cached(player_id, stats_date)
+    except (requests.RequestException, ValueError):
+        return {}
+
+
+@st.cache_data(ttl=21600, show_spinner=False)
 def get_recent_shots(player_id, season_id, before_date):
     """Use completed regular-season games before the slate, across seasons."""
     logs = []
@@ -407,6 +415,26 @@ def goalie_season_numbers(player_id, selected_date):
             "Source": "Current season SV%" if start == season_start else "Prior season SV%",
         }
     return None
+
+def snapshot_is_pregame(schedule, game_ids, now):
+    games_by_id = {
+        game.get("id"): game
+        for week in schedule.get("gameWeek", [])
+        for game in week.get("games", [])
+    }
+    if not game_ids:
+        return False
+    for game_id in game_ids:
+        game = games_by_id.get(game_id, {})
+        if str(game.get("gameState", "")).upper() not in {"FUT", "PRE"}:
+            return False
+        try:
+            start = datetime.fromisoformat(game["startTimeUTC"].replace("Z", "+00:00"))
+            if start.tzinfo is None or now >= start:
+                return False
+        except (KeyError, TypeError, ValueError):
+            return False
+    return True
 
 games = []
 try:
@@ -631,7 +659,7 @@ if games:
                 # Don't request stats/logs for players excluded by a confirmed dressed list.
                 if player_id is None or (dressed_ids and player_id not in dressed_ids):
                     continue
-                player_stats = get_player_stats(player_id)
+                player_stats = get_player_stats(player_id, today_str)
                 # Exclude today's games to avoid post-puck-drop data leakage.
                 season_start = int(selected_date[:4])
                 if int(selected_date[5:7]) < 7:
@@ -952,19 +980,9 @@ if games:
             "Goal Threat", "Goal Match", "Final Anytime", "Goalie Match",
             "Bet Tier", "L5 S/GP", "Shot Trend", "Lineup Status",
         ]
-        # Research-only opponent form: never enters Goal Match or ranking calculations.
-        recent_defense = {}
-        for opponent_team in sorted(set(opponent_map.values())):
-            if opponent_team and opponent_team != "TBD":
-                recent_defense[opponent_team] = get_recent_opponent_defense(
-                    opponent_team, season_id_roster, selected_date
-                )
-        skaters_df["L10 Opp GA/GP"] = skaters_df["Opponent"].map(
-            lambda opponent_team: (recent_defense.get(opponent_team) or {}).get("L10 Opp GA/GP")
-        )
-        skaters_df["L10 Opp Games"] = skaters_df["Opponent"].map(
-            lambda opponent_team: (recent_defense.get(opponent_team) or {}).get("L10 Opp Games")
-        )
+        # Research is loaded only on request, after the main board is visible.
+        skaters_df["L10 Opp GA/GP"] = None
+        skaters_df["L10 Opp Games"] = None
         advanced_columns = [
             "Overall Rank", "Team Rank", "Player", "Team", "Opponent",
             "Game Time", "Goals", "GP", "G/GP", "Shots", "S/GP", "L5 S/GP", "L10 S/GP", "Shot Trend", "Shot Games",
@@ -1301,15 +1319,25 @@ if games:
                 "Goalie status distinguishes confirmed GameCenter starters from unconfirmed proxies. "
                 "Career fallback is explicitly flagged. None of these research fields changes scores or ranks."
             )
-            st.dataframe(
-                skaters_df[[
-                    "Player", "Team", "Opponent", "Opp GA/GP",
-                    "L10 Opp GA/GP", "L10 Opp Games",
-                    "Opp Goalie", "Goalie Status", "Goalie Data",
-                    "Stats Source", "Lineup Status",
-                ]],
-                use_container_width=True, hide_index=True,
-            )
+            if st.checkbox("Load opponent research", key="nhl_load_research"):
+                recent_defense = {
+                    team: get_recent_opponent_defense(team, season_id_roster, selected_date)
+                    for team in sorted(set(opponent_map.values()))
+                    if team and team != "TBD"
+                }
+                for column in ("L10 Opp GA/GP", "L10 Opp Games"):
+                    skaters_df[column] = skaters_df["Opponent"].map(
+                        lambda team: (recent_defense.get(team) or {}).get(column)
+                    )
+                st.dataframe(
+                    skaters_df[[
+                        "Player", "Team", "Opponent", "Opp GA/GP",
+                        "L10 Opp GA/GP", "L10 Opp Games",
+                        "Opp Goalie", "Goalie Status", "Goalie Data",
+                        "Stats Source", "Lineup Status",
+                    ]],
+                    use_container_width=True, hide_index=True,
+                )
         with st.expander("📊 Advanced Stats — Full Player Data"):
             st.caption("Includes L10 shots/game, opponent goalie, goalie-data source, and season statistics.")
             st.dataframe(
@@ -1335,70 +1363,74 @@ if games:
             ]
             return view[display_columns]
 
-        scored_rows = []
-        for game_id in sorted(set(game_id_map.values())):
-            if not game_id:
-                continue
-            boxscore = get_game_data(game_id)
-            by_game = boxscore.get("playerByGameStats") or {}
-            for side in ("awayTeam", "homeTeam"):
-                team_abbrev = boxscore.get(side, {}).get("abbrev", "")
-                for group in ("forwards", "defense"):
-                    for skater in by_game.get(side, {}).get(group, []):
-                        goals_scored = int(skater.get("goals") or 0)
-                        if goals_scored > 0:
-                            scored_rows.append({
-                                "Game_ID": game_id,
-                                "Player_ID": skater.get("playerId"),
-                                "Team": team_abbrev,
-                                "Actual Goals": goals_scored,
-                            })
-        live_tracker = None
-        if scored_rows:
-            actual = pd.DataFrame(scored_rows).drop_duplicates(
-                subset=["Game_ID", "Player_ID"]
+        @st.fragment(run_every="5m")
+        def render_live_goal_tracker():
+            scored_rows = []
+            for game_id in sorted(set(game_id_map.values())):
+                if not game_id:
+                    continue
+                boxscore = get_game_data(game_id)
+                by_game = boxscore.get("playerByGameStats") or {}
+                for side in ("awayTeam", "homeTeam"):
+                    team_abbrev = boxscore.get(side, {}).get("abbrev", "")
+                    for group in ("forwards", "defense"):
+                        for skater in by_game.get(side, {}).get(group, []):
+                            goals_scored = int(skater.get("goals") or 0)
+                            if goals_scored > 0:
+                                scored_rows.append({
+                                    "Game_ID": game_id,
+                                    "Player_ID": skater.get("playerId"),
+                                    "Team": team_abbrev,
+                                    "Actual Goals": goals_scored,
+                                })
+            live_tracker = None
+            if scored_rows:
+                actual = pd.DataFrame(scored_rows).drop_duplicates(
+                    subset=["Game_ID", "Player_ID"]
+                )
+                live_tracker = actual.merge(
+                    skaters_df, on=["Player_ID", "Team"], how="left",
+                    indicator=True
+                )
+                live_tracker["Model Match"] = live_tracker["_merge"].map({
+                    "both": "✅ In Model", "left_only": "❌ Not In Model"
+                }).astype(str)
+                live_tracker["Player"] = live_tracker["Player"].fillna("Not on current board")
+            st.divider()
+            st.caption("Totals from available GameCenter boxscores for the selected slate, including games in progress.")
+            goal_total, scorer_total = st.columns(2)
+            goal_total.metric("Goals recorded", int(actual["Actual Goals"].sum()) if scored_rows else 0)
+            scorer_total.metric(
+                "Scorers in current model",
+                int(live_tracker.loc[live_tracker["_merge"] == "both", "Player_ID"].nunique())
+                if live_tracker is not None else 0,
             )
-            live_tracker = actual.merge(
-                skaters_df, on=["Player_ID", "Team"], how="left",
-                indicator=True
-            )
-            live_tracker["Model Match"] = live_tracker["_merge"].map({
-                "both": "✅ In Model", "left_only": "❌ Not In Model"
-            }).astype(str)
-            live_tracker["Player"] = live_tracker["Player"].fillna("Not on current board")
-        st.divider()
-        st.caption("Totals from available GameCenter boxscores for the selected slate, including games in progress.")
-        goal_total, scorer_total = st.columns(2)
-        goal_total.metric("Goals recorded", int(actual["Actual Goals"].sum()) if scored_rows else 0)
-        scorer_total.metric(
-            "Scorers in current model",
-            int(live_tracker.loc[live_tracker["_merge"] == "both", "Player_ID"].nunique())
-            if live_tracker is not None else 0,
-        )
 
-        st.subheader("🏒 Live Goal Tracker")
-        st.caption("Automatically matches GameCenter goal scorers with the current model board. Rankings are live, not frozen pregame snapshots.")
-        if live_tracker is not None:
-            st.dataframe(
-                goal_scorer_display(live_tracker.sort_values(
-                    ["Actual Goals", "Overall Rank"], ascending=[False, True]
-                ))
-                .style.map(style_board_navy)
-                .map(style_board_score, subset=[
-                    "Goal Match", "Goal Threat", "Final Anytime", "Goalie Match",
-                ])
-                .format({
-                    "Overall Rank": "{:.0f}", "Team Rank": "{:.0f}",
-                    "Actual Goals": "{:.0f}",
-                    "Goal Match": "{:.0f}", "Goal Threat": "{:.0f}",
-                    "Final Anytime": "{:.0f}", "Goalie Match": "{:.0f}",
-                    "L5 S/GP": "{:.1f}", "Shot Trend": "{:+.1f}",
-                }, na_rep="—"),
-                use_container_width=True, hide_index=True
-            )
-            st.caption("Live results update with GameCenter's 5-minute cache. Scores and rankings may change during games.")
-        else:
-            st.info("No goal scorers available in the selected slate's GameCenter boxscores yet.")
+            st.subheader("🏒 Live Goal Tracker")
+            st.caption("Automatically matches GameCenter goal scorers with the current model board. Rankings are live, not frozen pregame snapshots.")
+            if live_tracker is not None:
+                st.dataframe(
+                    goal_scorer_display(live_tracker.sort_values(
+                        ["Actual Goals", "Overall Rank"], ascending=[False, True]
+                    ))
+                    .style.map(style_board_navy)
+                    .map(style_board_score, subset=[
+                        "Goal Match", "Goal Threat", "Final Anytime", "Goalie Match",
+                    ])
+                    .format({
+                        "Overall Rank": "{:.0f}", "Team Rank": "{:.0f}",
+                        "Actual Goals": "{:.0f}",
+                        "Goal Match": "{:.0f}", "Goal Threat": "{:.0f}",
+                        "Final Anytime": "{:.0f}", "Goalie Match": "{:.0f}",
+                        "L5 S/GP": "{:.1f}", "Shot Trend": "{:+.1f}",
+                    }, na_rep="—"),
+                    use_container_width=True, hide_index=True
+                )
+                st.caption("Goal totals and results refresh every 5 minutes while this page is open. Rankings reflect the current loaded board.")
+            else:
+                st.info("No goal scorers available in the selected slate's GameCenter boxscores yet.")
+
+        render_live_goal_tracker()
 
         # A CSV snapshot preserves the pregame rankings independently of Streamlit reruns.
         st.divider()
@@ -1424,7 +1456,10 @@ if games:
             "https://api.github.com/repos/Acethemvp82/"
             f"nhl-anytime-goal-model/contents/{snapshot_path}"
         )
-        github_token = st.secrets.get("GITHUB_TOKEN", "")
+        try:
+            github_token = st.secrets.get("GITHUB_TOKEN", "")
+        except FileNotFoundError:
+            github_token = ""
         snapshot_headers = {
             "Accept": "application/vnd.github+json",
             "Authorization": f"Bearer {github_token}",
@@ -1432,7 +1467,11 @@ if games:
         } if github_token else {}
         stored_snapshot = None
         snapshot_status = "Manual CSV only (GITHUB_TOKEN not configured)"
-        if github_token:
+        snapshot_cache_key = f"nhl_frozen_snapshot_{selected_date}"
+        if snapshot_cache_key in st.session_state:
+            stored_snapshot = st.session_state[snapshot_cache_key].copy()
+            snapshot_status = "Saved pregame snapshot loaded"
+        elif github_token:
             try:
                 existing = requests.get(snapshot_api, headers=snapshot_headers, timeout=12)
                 if existing.status_code == 200:
@@ -1445,10 +1484,11 @@ if games:
                 elif existing.status_code == 404:
                     # Do not save if any scheduled game has already started.
                     # Schedule statuses are more reliable than device time zones.
-                    pregame_states = {"FUT", "PRE"}
-                    all_pregame = bool(len(daily_schedule)) and all(
-                        str(state).upper() in pregame_states
-                        for state in daily_schedule["Status"]
+                    get_nhl_schedule.clear()
+                    fresh_schedule = get_nhl_schedule()
+                    all_pregame = snapshot_is_pregame(
+                        fresh_schedule, set(daily_schedule["Game_ID"]),
+                        datetime.now(ZoneInfo("UTC")),
                     )
                     if all_pregame:
                         payload = {
@@ -1469,13 +1509,15 @@ if games:
                                 f"Automatic save unavailable (HTTP {created.status_code})"
                             )
                     else:
-                        snapshot_status = "No frozen snapshot: slate already started"
+                        snapshot_status = "No frozen snapshot: slate started or pregame status could not be verified"
                 else:
                     snapshot_status = (
                         f"Snapshot lookup unavailable (HTTP {existing.status_code})"
                     )
             except (requests.RequestException, ValueError, KeyError) as exc:
                 snapshot_status = f"Snapshot service unavailable: {type(exc).__name__}"
+        if stored_snapshot is not None:
+            st.session_state[snapshot_cache_key] = stored_snapshot.copy()
         st.caption(f"Automatic tracking: {snapshot_status}. Snapshots are never overwritten.")
         st.caption(
             "Automatic saving requires GITHUB_TOKEN in Streamlit Secrets and "
@@ -1646,5 +1688,6 @@ if games:
        
 
   
+
 
 
