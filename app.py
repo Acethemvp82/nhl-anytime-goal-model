@@ -274,11 +274,28 @@ def get_game_data(game_id):
         return response.json()
 
     return {}
+@st.cache_data(ttl=1800, show_spinner=False)
+def get_club_skaters(team, season, day):
+    """A single club request keeps season scoring available during player API outages."""
+    response = requests.get(
+        f"https://api-web.nhle.com/v1/club-stats/{team}/{season}/2", timeout=(3, 8)
+    )
+    response.raise_for_status()
+    payload = response.json()
+    if str(payload.get("season")) != season or str(payload.get("gameType")) != "2":
+        raise ValueError("Unexpected club season")
+    return {
+        row["playerId"]: row for row in payload["skaters"]
+        if row.get("playerId") and (row.get("gamesPlayed") or 0) > 0
+        and row.get("goals") is not None and row.get("shots") is not None
+    }
+
+
 class PlayerFeed:
     """Share a bounded worker pool, successful responses and cooldown across sessions."""
 
     def __init__(self):
-        self.pool = ThreadPoolExecutor(max_workers=4)
+        self.pool = ThreadPoolExecutor(max_workers=3)
         self.lock = Lock()
         self.responses = OrderedDict()
         self.next_request = 0
@@ -286,7 +303,9 @@ class PlayerFeed:
 
     def fetch(self, path, day):
         key = (path, day)
-        for attempt in range(2):
+        # Allow normal Retry-After windows to expire without abandoning the queue.
+        deadline = time.monotonic() + (75 if path.endswith("/landing") else 15)
+        for attempt in range(3):
             while True:
                 with self.lock:
                     now = time.monotonic()
@@ -296,9 +315,9 @@ class PlayerFeed:
                         return cached[1]
                     delay = max(self.cooldown, self.next_request) - now
                     if delay <= 0:
-                        self.next_request = now + 0.125
+                        self.next_request = now + 0.25
                         break
-                    if delay > 10:
+                    if now + delay > deadline:
                         return None
                 time.sleep(delay)
             try:
@@ -333,12 +352,29 @@ class PlayerFeed:
                     time.sleep(0.5)
         return None
 
-    def load(self, player_id, season_id, before_date, day):
-        stats = self.fetch(f"{player_id}/landing", day)
-        if not stats:
-            return None, None
+    def load(self, player_id, season_id, before_date, day, club_row):
+        if club_row:
+            stats = {**club_row, "featuredStats": {
+                "season": season_id, "regularSeason": {"subSeason": dict(club_row)}
+            }}
+        else:
+            stats = self.fetch(f"{player_id}/landing", day)
+            if not stats:
+                return None, None
         try:
-            return stats, get_recent_shots(self, player_id, season_id, before_date, day)
+            logs = self.fetch(f"{player_id}/game-log/{season_id}/2", day)
+            if logs is None:
+                return stats, None
+            if club_row and len(logs) >= club_row["gamesPlayed"]:
+                # Club totals can omit an earlier team after a trade.
+                totals = stats["featuredStats"]["regularSeason"]["subSeason"]
+                if len(logs) == club_row["gamesPlayed"] or len({g.get("teamAbbrev") for g in logs}) > 1:
+                    if all(g.get("shots") is not None and g.get("goals") is not None for g in logs):
+                        totals["gamesPlayed"] = len(logs)
+                        for field in ("goals", "shots", "powerPlayGoals", "powerPlayPoints"):
+                            if all(g.get(field) is not None for g in logs):
+                                totals[field] = sum(g[field] for g in logs)
+            return stats, get_recent_shots(self, player_id, season_id, before_date, day, logs)
         except (TypeError, ValueError, AttributeError, KeyError):
             return stats, None
 
@@ -348,14 +384,14 @@ def player_feed():
     return PlayerFeed()
 
 
-def get_recent_shots(feed, player_id, season_id, before_date, day):
+def get_recent_shots(feed, player_id, season_id, before_date, day, current_logs):
     """Use completed regular-season games before the slate, across seasons."""
     logs = []
     seasons = [season_id]
     prior_start = int(season_id[:4]) - 1
     seasons.append(f"{prior_start}{prior_start + 1}")
     for season in seasons:
-        season_logs = feed.fetch(f"{player_id}/game-log/{season}/2", day)
+        season_logs = current_logs if season == season_id else feed.fetch(f"{player_id}/game-log/{season}/2", day)
         if season_logs is None:
             return None
         logs.extend(
@@ -714,9 +750,16 @@ if games:
                 p for p in roster_players if p.get("id") is not None
                 and (not dressed_ids or p["id"] in dressed_ids)
             ]
+            try:
+                club = get_club_skaters(team, season_id_roster, today_str)
+            except (requests.RequestException, ValueError, TypeError, KeyError, AttributeError):
+                club = {}
+            # Prioritize players who need an individual lookup to appear at all.
             futures = {
-                feed.pool.submit(feed.load, p["id"], season_id_roster, selected_date, today_str): p["id"]
-                for p in eligible
+                feed.pool.submit(
+                    feed.load, p["id"], season_id_roster, selected_date, today_str, club.get(p["id"])
+                ): p["id"]
+                for p in sorted(eligible, key=lambda p: p["id"] in club)
             }
             results = {}
             for count, future in enumerate(as_completed(futures), 1):
@@ -763,11 +806,15 @@ if games:
                 featured = player_stats.get("featuredStats", {})
                 season_stats = featured.get("regularSeason", {}).get("subSeason", {})
 
+                if str(featured.get("season", season_id_roster)) != season_id_roster:
+                    season_stats = {}
                 games_played = season_stats.get("gamesPlayed") or 0
                 goals = season_stats.get("goals") or 0
                 shots = season_stats.get("shots") or 0
 
                 stat_source = "Current season" if games_played else "Career fallback (no season games)"
+                if player_id in club:
+                    stat_source = "Current season (club)"
                 if games_played == 0:
                     career_stats = featured.get("regularSeason", {}).get("career", {})
                     games_played = career_stats.get("gamesPlayed") or 0
@@ -919,6 +966,8 @@ if games:
                    f"{missing_logs} missing recent shot logs. Refresh to retry.")
     # Restore original tie order after prioritizing active matchups.
     skaters.sort(key=lambda row: row["Team"])
+    if missing_stats:
+        st.error("Partial rankings only. Missing players can change all ranks.")
     if skaters:
         skaters_df = pd.DataFrame(skaters)
         # Audit all scheduled teams before displaying rankings.
