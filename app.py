@@ -5,6 +5,10 @@ import hashlib
 import requests
 import base64
 import time
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from threading import Lock
+from email.utils import parsedate_to_datetime
 from datetime import datetime
 from zoneinfo import ZoneInfo
 st.set_page_config(
@@ -270,60 +274,95 @@ def get_game_data(game_id):
         return response.json()
 
     return {}
-@st.cache_data(ttl=21600, show_spinner=False)
-def _get_player_stats_cached(player_id, stats_date):
-    url = f"https://api-web.nhle.com/v1/player/{player_id}/landing"
+class PlayerFeed:
+    """Share a bounded worker pool, successful responses and cooldown across sessions."""
 
-    for attempt in range(5):
+    def __init__(self):
+        self.pool = ThreadPoolExecutor(max_workers=4)
+        self.lock = Lock()
+        self.responses = OrderedDict()
+        self.next_request = 0
+        self.cooldown = 0
+
+    def fetch(self, path, day):
+        key = (path, day)
+        for attempt in range(2):
+            while True:
+                with self.lock:
+                    now = time.monotonic()
+                    cached = self.responses.get(key)
+                    if cached and cached[0] > now:
+                        self.responses.move_to_end(key)
+                        return cached[1]
+                    delay = max(self.cooldown, self.next_request) - now
+                    if delay <= 0:
+                        self.next_request = now + 0.125
+                        break
+                    if delay > 10:
+                        return None
+                time.sleep(delay)
+            try:
+                response = requests.get(f"https://api-web.nhle.com/v1/player/{path}", timeout=(3, 6))
+                if response.status_code == 429:
+                    retry = response.headers.get("Retry-After", "")
+                    try:
+                        seconds = int(retry) if retry.isdigit() else parsedate_to_datetime(retry).timestamp() - time.time()
+                    except (ValueError, TypeError, OverflowError):
+                        seconds = 3
+                    with self.lock:
+                        self.cooldown = max(self.cooldown, time.monotonic() + max(2, seconds))
+                    continue
+                if 400 <= response.status_code < 500:
+                    return None
+                response.raise_for_status()
+                data = response.json()
+                if "/game-log/" in path:
+                    data = data.get("gameLog") if isinstance(data, dict) else None
+                    if not isinstance(data, list):
+                        return None
+                elif not isinstance(data, dict) or not data.get("featuredStats"):
+                    return None
+                with self.lock:
+                    self.responses[key] = (time.monotonic() + 21600, data)
+                    self.responses.move_to_end(key)
+                    if len(self.responses) > 3000:
+                        self.responses.popitem(last=False)
+                return data
+            except (requests.RequestException, ValueError):
+                if attempt == 0:
+                    time.sleep(0.5)
+        return None
+
+    def load(self, player_id, season_id, before_date, day):
+        stats = self.fetch(f"{player_id}/landing", day)
+        if not stats:
+            return None, None
         try:
-            response = requests.get(url, timeout=15)
-
-            if response.status_code == 429:
-                wait_time = 3 * (attempt + 1)
-                time.sleep(wait_time)
-                continue
-
-            response.raise_for_status()
-            return response.json()
-
-        except requests.RequestException:
-            if attempt < 4:
-                time.sleep(2 * (attempt + 1))
-                continue
-            raise
-
-    raise requests.RequestException("Player stats unavailable after retries")
+            return stats, get_recent_shots(self, player_id, season_id, before_date, day)
+        except (TypeError, ValueError, AttributeError, KeyError):
+            return stats, None
 
 
-def get_player_stats(player_id, stats_date):
-    # Failed requests must not poison the longer successful-data cache.
-    try:
-        return _get_player_stats_cached(player_id, stats_date)
-    except (requests.RequestException, ValueError):
-        return {}
+@st.cache_resource
+def player_feed():
+    return PlayerFeed()
 
 
-@st.cache_data(ttl=21600, show_spinner=False)
-def get_recent_shots(player_id, season_id, before_date):
+def get_recent_shots(feed, player_id, season_id, before_date, day):
     """Use completed regular-season games before the slate, across seasons."""
     logs = []
     seasons = [season_id]
     prior_start = int(season_id[:4]) - 1
     seasons.append(f"{prior_start}{prior_start + 1}")
     for season in seasons:
-        url = f"https://api-web.nhle.com/v1/player/{player_id}/game-log/{season}/2"
-        try:
-            response = requests.get(url, timeout=10)
-            response.raise_for_status()
-            payload = response.json()
-            season_logs = payload.get("gameLog", [])
-            logs.extend(
-                row for row in season_logs
-                if str(row.get("gameDate", "")) < str(before_date)
-                and row.get("shots") is not None
-            )
-        except (requests.RequestException, ValueError, TypeError):
-            continue
+        season_logs = feed.fetch(f"{player_id}/game-log/{season}/2", day)
+        if season_logs is None:
+            return None
+        logs.extend(
+            row for row in season_logs
+            if str(row.get("gameDate", "")) < str(before_date)
+            and row.get("shots") is not None
+        )
         if len(logs) >= 10:
             break
     logs.sort(key=lambda row: str(row.get("gameDate", "")), reverse=True)
@@ -517,7 +556,26 @@ if games:
     opp_ga_map = {}
     team_summary_map = {}
 
-    for team in slate_teams:
+    game_data_map = {}
+    boxscores_by_id = {}
+    goalie_map = {}
+    season_start_roster = int(selected_date[:4]) - (int(selected_date[5:7]) < 7)
+    season_id_roster = f"{season_start_roster}{season_start_roster + 1}"
+    roster_failures = {}
+    skaters = []
+    finished = {"OFF", "FINAL", "FINAL_OT", "FINAL_SO"}
+    done_games = set(daily_schedule.loc[daily_schedule["Status"].isin(finished), "Game_ID"])
+    active = [team for team in slate_teams if game_id_map[team] not in done_games]
+    ended = [team for team in slate_teams if game_id_map[team] in done_games]
+    feed = player_feed()
+    completed = missing_stats = missing_logs = 0
+    progress = st.progress(0, text="Loading NHL matchups…")
+    preview = st.empty()
+    for batch, phase in [(active, "Live and upcoming"), (ended, "Completed games")]:
+        if not batch:
+            continue
+        progress.progress(completed / len(slate_teams), text=f"{phase} · loading teams and goalies…")
+        for team in batch:
             team_stats = get_team_stats(team)
             team_summary_map[team] = team_stats
             data = team_stats.get("data", [])
@@ -526,147 +584,157 @@ if games:
                 opp_ga_map[team] = round(data[0].get("goalsAgainstPerGame", 0), 2)
             else:
                 opp_ga_map[team] = 0
-    game_data_map = {}
 
-    # Fetch each game once, then share the boxscore between both teams.
-    boxscores_by_id = {}
-    for team in slate_teams:
-        game_id = game_id_map.get(team)
-        if game_id and game_id not in boxscores_by_id:
-            boxscores_by_id[game_id] = get_game_data(game_id)
-        game_data_map[team] = boxscores_by_id.get(game_id, {})     
-    # GameCenter starters take priority. Before lineups appear, select the
-    # most-used roster goalie as an explicitly UNCONFIRMED proxy.
-    goalie_map = {}
-    for team in slate_teams:
-        goalie_map[team] = {
-            "Goalie": "Unknown", "Player_ID": None, "SV%": 0,
-            "GAA": 0, "Status": "Unknown", "Source": "Neutral fallback (no SV%)"
-        }
-        game_data = game_data_map.get(team, {})
-        by_game = game_data.get("playerByGameStats") or {}
-        side = "awayTeam" if team == game_data.get("awayTeam", {}).get("abbrev") else "homeTeam"
-        game_goalies = by_game.get(side, {}).get("goalies", [])
-        starter = next((g for g in game_goalies if g.get("starter") is True), None)
-        if starter:
-            candidates = [starter]
-            status = "GameCenter starter"
-        elif game_goalies:
-            candidates = game_goalies
-            status = "GameCenter listed (unconfirmed)"
-        else:
-            # A failed roster feed must not crash the entire slate.
-            goalie_season_start = int(selected_date[:4]) - (int(selected_date[5:7]) < 7)
-            goalie_season_id = f"{goalie_season_start}{goalie_season_start + 1}"
-            try:
-                roster = get_team_roster(team, goalie_season_id)
-            except RuntimeError:
-                roster = {}
-            candidates = roster.get("goalies", [])
-            status = "Roster proxy (unconfirmed)"
+        # Fetch each game once, then share the boxscore between both teams.
 
-        evaluated = []
-        for goalie in candidates:
-            goalie_id = goalie.get("playerId") or goalie.get("id")
-            if not goalie_id:
-                continue
-            stats = goalie_season_numbers(goalie_id, selected_date)
-            if stats:
-                evaluated.append((stats["GP"], goalie, goalie_id, stats))
-        if not evaluated:
-            continue
-        # Choose the goalie with the largest relevant-season sample, never
-        # call a roster proxy a confirmed starter.
-        _, goalie, goalie_id, stats = max(evaluated, key=lambda item: item[0])
-        name = goalie.get("name", {})
-        name = name.get("default", "") if isinstance(name, dict) else str(name or "")
-        if not name:
-            first, last = goalie.get("firstName", {}), goalie.get("lastName", {})
-            first = first.get("default", "") if isinstance(first, dict) else str(first or "")
-            last = last.get("default", "") if isinstance(last, dict) else str(last or "")
-            name = f"{first} {last}".strip()
-        goalie_map[team] = {
-            "Goalie": name or "Unknown", "Player_ID": goalie_id,
-            "SV%": stats["SV%"], "GAA": stats["GAA"],
-            "Status": status, "Source": stats["Source"],
-        }
-    season_start_roster = int(selected_date[:4]) - (int(selected_date[5:7]) < 7)
-    season_id_roster = f"{season_start_roster}{season_start_roster + 1}"
-    roster_failures = {}
-    skaters = []      
+        for team in batch:
+            game_id = game_id_map.get(team)
+            if game_id and game_id not in boxscores_by_id:
+                boxscores_by_id[game_id] = get_game_data(game_id)
+            game_data_map[team] = boxscores_by_id.get(game_id, {})
+        # GameCenter starters take priority. Before lineups appear, select the
+        # most-used roster goalie as an explicitly UNCONFIRMED proxy.
 
-    for team in slate_teams:
-        try:
-            roster = get_team_roster(team, season_id_roster)
-        except RuntimeError as exc:
-            roster = {}
-            roster_failures[team] = str(exc)
-        game_data = game_data_map.get(team, {})
-        
-        # Get the actual dressed skaters from the GameCenter boxscore
-        dressed_ids = set()
+        for team in batch:
+            goalie_map[team] = {
+                "Goalie": "Unknown", "Player_ID": None, "SV%": 0,
+                "GAA": 0, "Status": "Unknown", "Source": "Neutral fallback (no SV%)"
+            }
+            game_data = game_data_map.get(team, {})
+            by_game = game_data.get("playerByGameStats") or {}
+            side = "awayTeam" if team == game_data.get("awayTeam", {}).get("abbrev") else "homeTeam"
+            game_goalies = by_game.get(side, {}).get("goalies", [])
+            starter = next((g for g in game_goalies if g.get("starter") is True), None)
+            if starter:
+                candidates = [starter]
+                status = "GameCenter starter"
+            elif game_goalies:
+                candidates = game_goalies
+                status = "GameCenter listed (unconfirmed)"
+            else:
+                # A failed roster feed must not crash the entire slate.
+                goalie_season_start = int(selected_date[:4]) - (int(selected_date[5:7]) < 7)
+                goalie_season_id = f"{goalie_season_start}{goalie_season_start + 1}"
+                try:
+                    roster = get_team_roster(team, goalie_season_id)
+                except RuntimeError:
+                    roster = {}
+                candidates = roster.get("goalies", [])
+                status = "Roster proxy (unconfirmed)"
 
-        player_by_game = game_data.get("playerByGameStats") or {}
-
-        away_team = game_data.get("awayTeam", {}).get("abbrev", "")
-        home_team = game_data.get("homeTeam", {}).get("abbrev", "")
-
-        if team == away_team:
-            team_game_stats = player_by_game.get("awayTeam", {})
-        elif team == home_team:
-            team_game_stats = player_by_game.get("homeTeam", {})
-        else:
-            team_game_stats = {}
-
-        for group in ("forwards", "defense"):
-            for dressed_player in team_game_stats.get(group, []):
-                player_id = dressed_player.get("playerId")
-                if player_id is not None:
-                    dressed_ids.add(player_id)
-          
-            
-        roster_players = roster.get("forwards", []) + roster.get("defensemen", [])
-        roster_ids = {p.get("id") for p in roster_players}
-        # Supplement an incomplete roster with dressed skaters from GameCenter.
-        for group in ("forwards", "defense"):
-            for dressed_player in team_game_stats.get(group, []):
-                pid = dressed_player.get("playerId")
-                if pid is None or pid in roster_ids:
+            evaluated = []
+            for goalie in candidates:
+                goalie_id = goalie.get("playerId") or goalie.get("id")
+                if not goalie_id:
                     continue
-                first = dressed_player.get("firstName", {})
-                last = dressed_player.get("lastName", {})
+                stats = goalie_season_numbers(goalie_id, selected_date)
+                if stats:
+                    evaluated.append((stats["GP"], goalie, goalie_id, stats))
+            if not evaluated:
+                continue
+            # Choose the goalie with the largest relevant-season sample, never
+            # call a roster proxy a confirmed starter.
+            _, goalie, goalie_id, stats = max(evaluated, key=lambda item: item[0])
+            name = goalie.get("name", {})
+            name = name.get("default", "") if isinstance(name, dict) else str(name or "")
+            if not name:
+                first, last = goalie.get("firstName", {}), goalie.get("lastName", {})
                 first = first.get("default", "") if isinstance(first, dict) else str(first or "")
                 last = last.get("default", "") if isinstance(last, dict) else str(last or "")
-                roster_players.append({
-                    "id": pid,
-                    "firstName": {"default": first},
-                    "lastName": {"default": last},
-                    "positionCode": dressed_player.get("position", ""),
-                })
-                roster_ids.add(pid)
-        # When GameCenter has no dressed lineup, show the roster but flag it
-        # as unconfirmed; never silently discard potential starters.
-        if not roster_players and team in roster_failures:
-            st.error(roster_failures[team] + "; rankings incomplete. Retry after NHL API recovers.")
-        if not roster_players:
-            st.warning(
-                f"{team} is scheduled but roster and GameCenter skaters are unavailable."
-            )
+                name = f"{first} {last}".strip()
+            goalie_map[team] = {
+                "Goalie": name or "Unknown", "Player_ID": goalie_id,
+                "SV%": stats["SV%"], "GAA": stats["GAA"],
+                "Status": status, "Source": stats["Source"],
+            }
 
-        for player in roster_players:
+
+
+
+
+        for team in batch:
+            try:
+                roster = get_team_roster(team, season_id_roster)
+            except RuntimeError as exc:
+                roster = {}
+                roster_failures[team] = str(exc)
+            game_data = game_data_map.get(team, {})
+
+            # Get the actual dressed skaters from the GameCenter boxscore
+            dressed_ids = set()
+
+            player_by_game = game_data.get("playerByGameStats") or {}
+
+            away_team = game_data.get("awayTeam", {}).get("abbrev", "")
+            home_team = game_data.get("homeTeam", {}).get("abbrev", "")
+
+            if team == away_team:
+                team_game_stats = player_by_game.get("awayTeam", {})
+            elif team == home_team:
+                team_game_stats = player_by_game.get("homeTeam", {})
+            else:
+                team_game_stats = {}
+
+            for group in ("forwards", "defense"):
+                for dressed_player in team_game_stats.get(group, []):
+                    player_id = dressed_player.get("playerId")
+                    if player_id is not None:
+                        dressed_ids.add(player_id)
+
+
+            roster_players = roster.get("forwards", []) + roster.get("defensemen", [])
+            roster_ids = {p.get("id") for p in roster_players}
+            # Supplement an incomplete roster with dressed skaters from GameCenter.
+            for group in ("forwards", "defense"):
+                for dressed_player in team_game_stats.get(group, []):
+                    pid = dressed_player.get("playerId")
+                    if pid is None or pid in roster_ids:
+                        continue
+                    first = dressed_player.get("firstName", {})
+                    last = dressed_player.get("lastName", {})
+                    first = first.get("default", "") if isinstance(first, dict) else str(first or "")
+                    last = last.get("default", "") if isinstance(last, dict) else str(last or "")
+                    roster_players.append({
+                        "id": pid,
+                        "firstName": {"default": first},
+                        "lastName": {"default": last},
+                        "positionCode": dressed_player.get("position", ""),
+                    })
+                    roster_ids.add(pid)
+            # When GameCenter has no dressed lineup, show the roster but flag it
+            # as unconfirmed; never silently discard potential starters.
+            if not roster_players and team in roster_failures:
+                st.error(roster_failures[team] + "; rankings incomplete. Retry after NHL API recovers.")
+            if not roster_players:
+                st.warning(
+                    f"{team} is scheduled but roster and GameCenter skaters are unavailable."
+                )
+
+            eligible = [
+                p for p in roster_players if p.get("id") is not None
+                and (not dressed_ids or p["id"] in dressed_ids)
+            ]
+            futures = {
+                feed.pool.submit(feed.load, p["id"], season_id_roster, selected_date, today_str): p["id"]
+                for p in eligible
+            }
+            results = {}
+            for count, future in enumerate(as_completed(futures), 1):
+                results[futures[future]] = future.result()
+                if count % 4 == 0 or count == len(futures):
+                    progress.progress((completed + count / len(futures)) / len(slate_teams),
+                                      text=f"{phase} · {team} · {count}/{len(futures)} skaters")
+            completed += 1
+            for player in eligible:
                 position = player.get("positionCode", "")
-                player_id = player.get("id")
-                # Don't request stats/logs for players excluded by a confirmed dressed list.
-                if player_id is None or (dressed_ids and player_id not in dressed_ids):
+                player_id = player["id"]
+                player_stats, recent_shots = results[player_id]
+                if not player_stats:
+                    missing_stats += 1
                     continue
-                player_stats = get_player_stats(player_id, today_str)
-                # Exclude today's games to avoid post-puck-drop data leakage.
-                season_start = int(selected_date[:4])
-                if int(selected_date[5:7]) < 7:
-                    season_start -= 1
-                season_id = f"{season_start}{season_start + 1}"
-                recent_shots = get_recent_shots(player_id, season_id, selected_date) or {}
-
+                if recent_shots is None:
+                    missing_logs += 1
+                    recent_shots = {}
                 # GameCenter entries may omit firstName/lastName, but include
                 # name.default; player landing also supplies fullName.
                 def readable_name(value):
@@ -687,25 +755,25 @@ if games:
                     ).strip()
                 if not full_name:
                     full_name = f"Player ID {player_id}"
-               
-        
+
+
                 # Dressed skater eligibility was checked before API requests.
 
-    
+
                 featured = player_stats.get("featuredStats", {})
                 season_stats = featured.get("regularSeason", {}).get("subSeason", {})
-    
+
                 games_played = season_stats.get("gamesPlayed") or 0
                 goals = season_stats.get("goals") or 0
                 shots = season_stats.get("shots") or 0
-    
+
                 stat_source = "Current season" if games_played else "Career fallback (no season games)"
                 if games_played == 0:
                     career_stats = featured.get("regularSeason", {}).get("career", {})
                     games_played = career_stats.get("gamesPlayed") or 0
                     goals = career_stats.get("goals") or 0
                     shots = career_stats.get("shots") or 0
-    
+
                 # Research-only power-play usage indicators from the same NHL
                 # player landing response. Missing fields stay missing.
                 pp_goals = season_stats.get("powerPlayGoals")
@@ -736,44 +804,44 @@ if games:
 
                 goal_rate_score = min(goals_per_game / 0.60, 1.0) * 50
                 shot_rate_score = min(shots_per_game / 4.0, 1.0) * 50
-    
+
                 goal_threat = round(goal_rate_score + shot_rate_score, 1)
                 matchup_score = min(opp_ga_per_game / 4.0, 1.0) * 100
-    
+
                 goal_match = round(
                     (goal_threat * 0.70) +
                     (matchup_score * 0.30),
                     1
                 )
-    
+
                 opponent = opponent_map.get(team, "TBD")
                 opp_goalie = goalie_map.get(opponent, {"SV%": 0, "GAA": 0})
                 opp_goalie_name = opp_goalie.get("Goalie", "Unknown")
                 game_data = game_data_map.get(team, {})
                 game_id = game_id_map.get(team)
-    
+
                 # Identify opponent goalie from this game's data
                 opp_goalie_name = "Unknown"
-    
+
                 if game_data:
                     away_team = game_data.get("awayTeam", {}).get("abbrev", "")
                     home_team = game_data.get("homeTeam", {}).get("abbrev", "")
-    
+
                     if team == away_team:
                         opponent_side = game_data.get("homeTeam", {})
                     else:
                         opponent_side = game_data.get("awayTeam", {})
-    
+
                 # Use current-season goalie stats when available
                 if opponent in goalie_map:
                     opp_goalie = goalie_map[opponent]
                     opp_goalie_name = opp_goalie.get("Goalie", "Unknown")
                 else:
                     opp_goalie = {"SV%": 0, "GAA": 0}
-    
+
                 goalie_sv = opp_goalie.get("SV%", 0) or 0
                 goalie_gaa = opp_goalie.get("GAA", 0) or 0
-    
+
                 if goalie_sv > 0:
                     sv_weakness = max(0, min((0.920 - goalie_sv) / 0.050, 1.0))
                     raw_goalie_match = sv_weakness * 100
@@ -792,13 +860,13 @@ if games:
                     )
                 else:
                     goalie_match = 50
-    
+
                 final_anytime = round(
                     (goal_match * 0.75) +
                     (goalie_match * 0.25),
                     1
                 )
-    
+
                 skaters.append({
                     "Player": full_name.strip(),
                     "Team": team,
@@ -833,14 +901,24 @@ if games:
                     "L5 G/GP": recent_shots.get("L5 G/GP"),
                     "L10 G/GP": recent_shots.get("L10 G/GP"),
                     "Player_ID": player_id
-                })          
-           
-                        
-                        
-                    
-                         
-                         
+                })
 
+        if batch is active and ended and skaters:
+            early = pd.DataFrame(skaters).sort_values(
+                ["Final Anytime", "Goal Match", "Goal Threat"], ascending=False
+            )
+            with preview.container():
+                st.caption("Live and upcoming preview · full-slate ranks and tracker loading")
+                st.dataframe(early[["Player", "Team", "Goal Threat", "Goal Match", "Final Anytime"]],
+                             hide_index=True, width="stretch")
+
+    progress.empty()
+    preview.empty()
+    if missing_stats or missing_logs:
+        st.warning(f"NHL data incomplete · {missing_stats} skaters unavailable · "
+                   f"{missing_logs} missing recent shot logs. Refresh to retry.")
+    # Restore original tie order after prioritizing active matchups.
+    skaters.sort(key=lambda row: row["Team"])
     if skaters:
         skaters_df = pd.DataFrame(skaters)
         # Audit all scheduled teams before displaying rankings.
@@ -1490,7 +1568,7 @@ if games:
                         fresh_schedule, set(daily_schedule["Game_ID"]),
                         datetime.now(ZoneInfo("UTC")),
                     )
-                    if all_pregame:
+                    if all_pregame and not (missing_stats or missing_logs or missing):
                         payload = {
                             "message": f"Freeze NHL pregame rankings for {selected_date}",
                             "content": base64.b64encode(
@@ -1508,6 +1586,8 @@ if games:
                             snapshot_status = (
                                 f"Automatic save unavailable (HTTP {created.status_code})"
                             )
+                    elif all_pregame:
+                        snapshot_status = "Pregame save paused while NHL data is incomplete"
                     else:
                         snapshot_status = "No frozen snapshot: slate started or pregame status could not be verified"
                 else:
@@ -1684,7 +1764,7 @@ if games:
             except (ValueError, KeyError, pd.errors.ParserError) as exc:
                 st.error(f"Could not process the snapshot: {exc}")
     else:
-        st.warning("No NHL games found.")
+        st.warning("No skater data available. Refresh to retry the NHL feed.")
        
 
   
