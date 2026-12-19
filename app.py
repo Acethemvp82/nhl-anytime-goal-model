@@ -459,25 +459,23 @@ def get_recent_shots(feed, player_id, season_id, before_date, day, current_logs)
     }
 
 
-@st.cache_data(ttl=1800)
-def get_team_stats(team):
-    url = f"https://api.nhle.com/stats/rest/en/team/summary?cayenneExp=teamAbbrev=%22{team}%22"
+@st.cache_data(ttl=1800, show_spinner=False)
+def standings_defense(as_of, season):
+    response = requests.get(f"https://api-web.nhle.com/v1/standings/{as_of}", timeout=(3, 8))
+    response.raise_for_status()
+    rates = {}
+    for row in response.json()["standings"]:
+        if str(row.get("seasonId")) != season or row.get("date", "") > as_of:
+            continue
+        team = row.get("teamAbbrev", {}).get("default")
+        games = row.get("gamesPlayed") or 0
+        against = row.get("goalAgainst")
+        if team and games > 0 and against is not None and against >= 0:
+            rates[team] = round(against / games, 2)
+    if not rates:
+        raise ValueError("No matching standings")
+    return rates
 
-    for attempt in range(2):
-        try:
-            response = requests.get(url, timeout=(3, 6))
-            if 400 <= response.status_code < 500:
-                return {}
-            response.raise_for_status()
-            return response.json()
-
-        except requests.RequestException:
-            if attempt < 1:
-                time.sleep(2 * (attempt + 1))
-                continue
-            return {}
-
-    return {}
 
 @st.cache_data(ttl=1800)
 def get_goalie_stats(player_id, season_id):
@@ -623,7 +621,7 @@ if games:
             opponent_map[home_team] = away_team
             # Opponent goals-against per game
     opp_ga_map = {}
-    team_summary_map = {}
+
 
     game_data_map = {}
     boxscores_by_id = {}
@@ -638,6 +636,21 @@ if games:
     ended = [team for team in slate_teams if game_id_map[team] in done_games]
     pending = []
     active_pending = []
+    # Use the last completed day so results on this slate cannot change opponent rates.
+    cutoff = min(today_str, str((pd.Timestamp(selected_date) - pd.Timedelta(days=1)).date()))
+    for as_of in (cutoff, str((pd.Timestamp(cutoff) - pd.Timedelta(days=1)).date())):
+        try:
+            rates = standings_defense(as_of, season_id_roster)
+        except (requests.RequestException, ValueError, KeyError, TypeError, AttributeError):
+            continue
+        for team, rate in rates.items():
+            opp_ga_map.setdefault(team, rate)
+        if all(team in opp_ga_map for team in slate_teams):
+            break
+    missing_defense = set(slate_teams) - opp_ga_map.keys()
+    if missing_defense:
+        st.warning("Opponent defense unavailable for " + ", ".join(sorted(missing_defense))
+                   + ". Affected matchups use a neutral rating and have no pick flags.")
     completed = missing_stats = missing_logs = 0
     progress = st.progress(0, text="Loading NHL matchups…")
     preview = st.empty()
@@ -645,16 +658,6 @@ if games:
         if not batch:
             continue
         progress.progress(completed / len(slate_teams), text=f"{phase} · loading teams and goalies…")
-        for team in batch:
-            team_stats = get_team_stats(team)
-            team_summary_map[team] = team_stats
-            data = team_stats.get("data", [])
-
-            if data:
-                opp_ga_map[team] = round(data[0].get("goalsAgainstPerGame", 0), 2)
-            else:
-                opp_ga_map[team] = 0
-
         # Fetch each game once, then share the boxscore between both teams.
 
         for team in batch:
@@ -870,24 +873,13 @@ if games:
                 goals_per_game = round(goals / games_played, 3) if games_played else 0
                 shots_per_game = round(shots / games_played, 2) if games_played else 0
                 opponent = opponent_map.get(team, "TBD")
-                # Reuse the exact same team summary response, cached before player processing.
-                opponent_data = team_summary_map.get(opponent, {}).get("data", [])
-                if opponent_data:
-                    opponent_row = opponent_data[0]
-                    opp_goals_against = opponent_row.get("goalsAgainst", 0)
-                    opp_games_played = opponent_row.get("gamesPlayed", 0)
-                    opp_ga_per_game = (
-                        round(opp_goals_against / opp_games_played, 2)
-                        if opp_games_played else 0
-                    )
-                else:
-                    opp_ga_per_game = 0
+                opp_ga_per_game = opp_ga_map.get(opponent)
 
                 goal_rate_score = min(goals_per_game / 0.60, 1.0) * 50
                 shot_rate_score = min(shots_per_game / 4.0, 1.0) * 50
 
                 goal_threat = round(goal_rate_score + shot_rate_score, 1)
-                matchup_score = min(opp_ga_per_game / 4.0, 1.0) * 100
+                matchup_score = 50 if opp_ga_per_game is None else min(opp_ga_per_game / 4.0, 1.0) * 100
 
                 goal_match = round(
                     (goal_threat * 0.70) +
@@ -953,7 +945,7 @@ if games:
                     "Team": team,
                     "Opponent": opponent_map.get(team, "TBD"),
                     "Game Time": game_time_map.get(team, "TBD"),
-                    "Opp GA/GP": opp_ga_map.get(opponent_map.get(team, ""), 0),
+                    "Opp GA/GP": opp_ga_per_game,
                     "Goal Threat": goal_threat,
                     "Goal Match": goal_match,
                     "Final Anytime": final_anytime,
@@ -1136,16 +1128,14 @@ if games:
             "Goalie Match >= 45": pd.to_numeric(skaters_df["Goalie Match"], errors="coerce") >= 45,
             "L5 shots/game >= 2": pd.to_numeric(skaters_df["L5 S/GP"], errors="coerce") >= 2,
         }
-        hammer_checks = pd.Series(True, index=skaters_df.index)
-        for passes_rule in hammer_rules.values():
-            hammer_checks &= passes_rule.fillna(False)
-        skaters_df["Hammer"] = hammer_checks.map({True: "🔨", False: ""})
+        skaters_df = add_pregame_qualifiers(skaters_df)
+        skaters_df.loc[skaters_df["Opponent"].isin(missing_defense), ["Hammer", "Longshot"]] = ""
 
         for col in ["Opp GA/GP", "Goal Threat", "Goal Match", "Goalie Match", "Final Anytime"]:
             if col in skaters_df.columns:
                 skaters_df[col] = skaters_df[col].round(1)
         main_columns = [
-            "Overall Rank", "Game Time", "Team Rank", "Player", "Team", "Hammer",
+            "Overall Rank", "Game Time", "Team Rank", "Player", "Team", "Hammer", "Longshot",
             "Goal Threat", "Goal Match", "Final Anytime", "Goalie Match",
             "Bet Tier", "L5 S/GP", "Shot Trend", "Lineup Status",
         ]
@@ -1234,7 +1224,7 @@ if games:
             )
             st.dataframe(
                 shortlist[[
-                    "Overall Rank", "Player", "Team", "Goal Threat",
+                    "Overall Rank", "Player", "Team", "Hammer", "Longshot", "Goal Threat",
                     "Goal Match", "Final Anytime", "Bet Tier",
                     "Lineup Check", "Goalie Check", "Sample Check",
                 ]].style
@@ -1284,9 +1274,14 @@ if games:
                 board_view = board_view[board_view["Hammer"].eq("🔨")]
             if hide_finished and finished_teams:
                 st.caption(f"Hidden {len(finished_teams) // 2} finished games · Uncheck to show them again")
-            st.caption(f"Showing {len(board_view)} of {len(skaters_df)} skaters · {int(hammer_checks.sum())} hammer qualifiers · Original slate ranks retained")
+            visible_hammers = int(board_view["Hammer"].eq("🔨").sum())
+            visible_longshots = int(board_view["Longshot"].eq("💎").sum())
+            st.caption(f"Showing {len(board_view)} of {len(skaters_df)} skaters · "
+                       f"🔨 {visible_hammers} · 💎 {visible_longshots}"
+                       + (" · Updating" if pending else ""))
             with st.expander("Board guide and data checks"):
                 st.caption("🔨 Hammer: team rank 1–3, Final Anytime ≥65, Goal Match ≥60, Goalie Match ≥45, and L5 shots/game ≥2. Informational only; rankings unchanged.")
+                st.caption("💎 Longshot: team rank 6+, Goal Match ≥55, Goalie Match ≥45, L5 shots/game ≥2 and rising shot trend.")
                 with st.expander("🔨 Hammer Filter Diagnostics"):
                     st.caption("Counts passing each requirement independently. Missing data does not pass a requirement.")
                     st.dataframe(
@@ -1328,26 +1323,6 @@ if games:
                 # Keep native table controls: fullscreen, sorting, search and download.
                 # Only the display copy changes; snapshots and model values stay intact.
                 board_display = board_view[main_columns].copy()
-                # Display-only longshot watch: never modify skaters_df, ranks, or Hammer.
-                # A diamond signals a data-based opportunity, not verified betting odds.
-                diamond_checks = (
-                    (pd.to_numeric(board_view["Team Rank"], errors="coerce") >= 6)
-                    & (pd.to_numeric(board_view["Goal Match"], errors="coerce") >= 55)
-                    & (pd.to_numeric(board_view["Goalie Match"], errors="coerce") >= 45)
-                    & (pd.to_numeric(board_view["L5 S/GP"], errors="coerce") >= 2)
-                    & (pd.to_numeric(board_view["Shot Trend"], errors="coerce") > 0)
-                ).fillna(False)
-                # Keep player names clean; display the signal in its own column.
-                board_display.insert(
-                    board_display.columns.get_loc("Hammer") + 1,
-                    "Longshot",
-                    diamond_checks.map({True: "💎", False: ""}),
-                )
-                st.caption(
-                    f"💎 Longshot Watch: {int(diamond_checks.sum())} visible candidates "
-                    "(team rank 6+, Goal Match ≥55, Goalie Match ≥45, "
-                    "L5 shots/game ≥2, rising shot trend). No odds used; rankings unchanged."
-                )
                 board_display["Bet Tier"] = board_display["Bet Tier"].map(
                     lambda tier: next((name for name in ("ELITE", "STRONG", "GOOD", "LEAN")
                                        if name in str(tier)), "PASS")
@@ -1517,13 +1492,6 @@ if games:
         # Keep scorer tables aligned with the main board without changing model data.
         def goal_scorer_display(rows):
             view = rows.copy()
-            view["Longshot"] = (
-                (pd.to_numeric(view["Team Rank"], errors="coerce") >= 6)
-                & (pd.to_numeric(view["Goal Match"], errors="coerce") >= 55)
-                & (pd.to_numeric(view["Goalie Match"], errors="coerce") >= 45)
-                & (pd.to_numeric(view["L5 S/GP"], errors="coerce") >= 2)
-                & (pd.to_numeric(view["Shot Trend"], errors="coerce") > 0)
-            ).fillna(False).map({True: "💎", False: ""})
             display_columns = [
                 "Overall Rank", "Team Rank", "Player", "Team", "Actual Goals",
                 "Hammer", "Longshot", "Goal Threat", "Goal Match",
@@ -1613,7 +1581,6 @@ if games:
             "L5 S/GP", "Shot Trend"
         ]
         snapshot_df = skaters_df.copy()
-        snapshot_df = add_pregame_qualifiers(snapshot_df)
         snapshot_df["Date"] = selected_date
         snapshot_df["Game_ID"] = snapshot_df["Team"].map(game_id_map)
         snapshot_df = snapshot_df[tracking_cols]
@@ -1659,7 +1626,7 @@ if games:
                         fresh_schedule, set(daily_schedule["Game_ID"]),
                         datetime.now(ZoneInfo("UTC")),
                     )
-                    if all_pregame and not (pending or missing_stats or missing_logs or missing):
+                    if all_pregame and not (missing_defense or pending or missing_stats or missing_logs or missing):
                         payload = {
                             "message": f"Freeze NHL pregame rankings for {selected_date}",
                             "content": base64.b64encode(
