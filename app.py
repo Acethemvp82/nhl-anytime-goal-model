@@ -7,7 +7,7 @@ import requests
 import base64
 import time
 from collections import OrderedDict
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 from threading import Lock
 from email.utils import parsedate_to_datetime
 from datetime import datetime
@@ -305,10 +305,36 @@ class PlayerFeed:
 
     def __init__(self):
         self.pool = ThreadPoolExecutor(max_workers=3)
+        self.priority = ThreadPoolExecutor(max_workers=1)
+        self.jobs = OrderedDict()
         self.lock = Lock()
         self.responses = OrderedDict()
         self.next_request = 0
         self.cooldown = 0
+
+    def submit(self, player_id, season, slate, today, row):
+        # Share work between page refreshes. Invalidate results when club totals change.
+        key = (player_id, season, slate, today, (row or {}).get("gamesPlayed"),
+               (row or {}).get("goals"), (row or {}).get("shots"))
+        with self.lock:
+            now = time.monotonic()
+            if key in self.jobs:
+                started, job = self.jobs[key]
+                if not job.done() or now - started < 21600:
+                    self.jobs.move_to_end(key)
+                    return job
+            pool = self.pool if row else self.priority
+            job = pool.submit(self.load, player_id, season, slate, today, row)
+            self.jobs[key] = (now, job)
+            if len(self.jobs) > 3000:
+                self.jobs.popitem(last=False)
+            return job
+
+    def retry_incomplete(self):
+        with self.lock:
+            for key, (_, job) in list(self.jobs.items()):
+                if job.done() and (job.exception() or job.result()[1] is None):
+                    del self.jobs[key]
 
     def fetch(self, path, day):
         key = (path, day)
@@ -437,19 +463,16 @@ def get_recent_shots(feed, player_id, season_id, before_date, day, current_logs)
 def get_team_stats(team):
     url = f"https://api.nhle.com/stats/rest/en/team/summary?cayenneExp=teamAbbrev=%22{team}%22"
 
-    for attempt in range(5):
+    for attempt in range(2):
         try:
-            response = requests.get(url, timeout=15)
-
-            if response.status_code == 429:
-                time.sleep(2 * (attempt + 1))
-                continue
-
+            response = requests.get(url, timeout=(3, 6))
+            if 400 <= response.status_code < 500:
+                return {}
             response.raise_for_status()
             return response.json()
 
         except requests.RequestException:
-            if attempt < 4:
+            if attempt < 1:
                 time.sleep(2 * (attempt + 1))
                 continue
             return {}
@@ -564,12 +587,14 @@ if games:
     index=default_index
         )
 
+    feed = player_feed("background-v1")
     if st.button(
         "Refresh lineups",
         help="Fetch fresh GameCenter boxscores and rebuild the board's lineup status.",
         key="nhl_refresh_lineups",
     ):
         get_game_data.clear()
+        feed.retry_incomplete()
 
     daily_schedule = schedule_df[
             schedule_df["Date"] == selected_date
@@ -611,7 +636,8 @@ if games:
     done_games = set(daily_schedule.loc[daily_schedule["Status"].isin(finished), "Game_ID"])
     active = [team for team in slate_teams if game_id_map[team] not in done_games]
     ended = [team for team in slate_teams if game_id_map[team] in done_games]
-    feed = player_feed("club-stats-v2")
+    pending = []
+    active_pending = []
     completed = missing_stats = missing_logs = 0
     progress = st.progress(0, text="Loading NHL matchups…")
     preview = st.empty()
@@ -762,36 +788,30 @@ if games:
                 club = get_club_skaters(team, season_id_roster, today_str)
             except (requests.RequestException, ValueError, TypeError, KeyError, AttributeError):
                 club = {}
-            # Prioritize players who need an individual lookup to appear at all.
-            futures = {
-                feed.pool.submit(
-                    feed.load, p["id"], season_id_roster, selected_date, today_str, club.get(p["id"])
-                ): p["id"]
-                for p in sorted(eligible, key=lambda p: p["id"] in club)
-            }
-            results = {}
-            for count, future in enumerate(as_completed(futures), 1):
-                player_id = futures[future]
-                try:
-                    results[player_id] = future.result()
-                except Exception:
-                    # Isolate worker failures and retain verified season totals.
-                    logging.exception("NHL player load failed for %s", player_id)
-                    results[player_id] = club_player_stats(club.get(player_id), season_id_roster), None
-                if count % 4 == 0 or count == len(futures):
-                    progress.progress((completed + count / len(futures)) / len(slate_teams),
-                                      text=f"{phase} · {team} · {count}/{len(futures)} skaters")
             completed += 1
+            progress.progress(completed / len(slate_teams), text=f"{phase} · {team}")
             for player in eligible:
                 position = player.get("positionCode", "")
                 player_id = player["id"]
-                player_stats, recent_shots = results[player_id]
+                row = club.get(player_id)
+                job = feed.submit(player_id, season_id_roster, selected_date, today_str, row)
+                player_stats = club_player_stats(row, season_id_roster)
+                recent_shots = None
+                if job.done():
+                    try:
+                        player_stats, recent_shots = job.result()
+                    except Exception:
+                        logging.exception("NHL player load failed for %s", player_id)
+                    if recent_shots is None:
+                        missing_logs += 1
+                else:
+                    pending.append(job)
+                    if batch is active:
+                        active_pending.append(job)
                 if not player_stats:
                     missing_stats += 1
                     continue
-                if recent_shots is None:
-                    missing_logs += 1
-                    recent_shots = {}
+                recent_shots = recent_shots or {}
                 # GameCenter entries may omit firstName/lastName, but include
                 # name.default; player landing also supplies fullName.
                 def readable_name(value):
@@ -975,12 +995,20 @@ if games:
 
     progress.empty()
     preview.empty()
-    if missing_stats or missing_logs:
+    if pending:
+        @st.fragment(run_every="4s")
+        def watch_player_data():
+            remaining = sum(not job.done() for job in pending)
+            if not remaining or (active_pending and all(job.done() for job in active_pending)):
+                st.rerun()
+            st.caption(f"Updating {remaining} player records · ranks and 🔨 picks are provisional.")
+        watch_player_data()
+    elif missing_stats or missing_logs:
         st.warning(f"NHL data incomplete · {missing_stats} skaters unavailable · "
-                   f"{missing_logs} missing recent shot logs. Refresh to retry.")
+                   f"{missing_logs} missing recent shot logs. Use Refresh lineups to retry.")
     # Restore original tie order after prioritizing active matchups.
     skaters.sort(key=lambda row: row["Team"])
-    if missing_stats:
+    if missing_stats and not pending:
         st.error("Partial rankings only. Missing players can change all ranks.")
     if skaters:
         skaters_df = pd.DataFrame(skaters)
@@ -1004,7 +1032,7 @@ if games:
 
         coverage["Coverage"] = coverage.apply(lineup_coverage, axis=1)
         missing = coverage.loc[coverage["Skaters"] == 0, "Team"].tolist()
-        if missing:
+        if missing and not pending:
             st.error("Scheduled teams missing from rankings: " + ", ".join(missing))
         pending_lineups = int(coverage["Lineup Status"].eq("Roster Candidate").sum())
         if pending_lineups:
@@ -1283,7 +1311,7 @@ if games:
                         "Missing shot values mean insufficient accessible game history "
                         "or unavailable player logs; they are not zero-shot games."
                     )
-                if shot_available == 0:
+                if shot_available == 0 and not pending:
                     st.warning(
                         "Recent shot logs are unavailable for this slate. "
                         "Existing model rankings are unaffected."
@@ -1631,7 +1659,7 @@ if games:
                         fresh_schedule, set(daily_schedule["Game_ID"]),
                         datetime.now(ZoneInfo("UTC")),
                     )
-                    if all_pregame and not (missing_stats or missing_logs or missing):
+                    if all_pregame and not (pending or missing_stats or missing_logs or missing):
                         payload = {
                             "message": f"Freeze NHL pregame rankings for {selected_date}",
                             "content": base64.b64encode(
@@ -1826,7 +1854,7 @@ if games:
                             )
             except (ValueError, KeyError, pd.errors.ParserError) as exc:
                 st.error(f"Could not process the snapshot: {exc}")
-    else:
+    elif not pending:
         st.warning("No skater data available. Refresh to retry the NHL feed.")
        
 
