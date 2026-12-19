@@ -2,6 +2,7 @@ import streamlit as st
 import pandas as pd
 import numpy as np
 import hashlib
+import logging
 import requests
 import base64
 import time
@@ -291,6 +292,14 @@ def get_club_skaters(team, season, day):
     }
 
 
+def club_player_stats(row, season_id):
+    if not row:
+        return None
+    return {**row, "featuredStats": {
+        "season": season_id, "regularSeason": {"subSeason": dict(row)}
+    }}
+
+
 class PlayerFeed:
     """Share a bounded worker pool, successful responses and cooldown across sessions."""
 
@@ -354,9 +363,7 @@ class PlayerFeed:
 
     def load(self, player_id, season_id, before_date, day, club_row):
         if club_row:
-            stats = {**club_row, "featuredStats": {
-                "season": season_id, "regularSeason": {"subSeason": dict(club_row)}
-            }}
+            stats = club_player_stats(club_row, season_id)
         else:
             stats = self.fetch(f"{player_id}/landing", day)
             if not stats:
@@ -380,7 +387,8 @@ class PlayerFeed:
 
 
 @st.cache_resource
-def player_feed():
+def player_feed(loader_version):
+    """Include the worker interface in the cache key across Streamlit hot reloads."""
     return PlayerFeed()
 
 
@@ -603,7 +611,7 @@ if games:
     done_games = set(daily_schedule.loc[daily_schedule["Status"].isin(finished), "Game_ID"])
     active = [team for team in slate_teams if game_id_map[team] not in done_games]
     ended = [team for team in slate_teams if game_id_map[team] in done_games]
-    feed = player_feed()
+    feed = player_feed("club-stats-v2")
     completed = missing_stats = missing_logs = 0
     progress = st.progress(0, text="Loading NHL matchups…")
     preview = st.empty()
@@ -763,7 +771,13 @@ if games:
             }
             results = {}
             for count, future in enumerate(as_completed(futures), 1):
-                results[futures[future]] = future.result()
+                player_id = futures[future]
+                try:
+                    results[player_id] = future.result()
+                except Exception:
+                    # Isolate worker failures and retain verified season totals.
+                    logging.exception("NHL player load failed for %s", player_id)
+                    results[player_id] = club_player_stats(club.get(player_id), season_id_roster), None
                 if count % 4 == 0 or count == len(futures):
                     progress.progress((completed + count / len(futures)) / len(slate_teams),
                                       text=f"{phase} · {team} · {count}/{len(futures)} skaters")
