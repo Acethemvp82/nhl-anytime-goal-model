@@ -261,10 +261,13 @@ def get_recent_opponent_defense(team, season_id, before_date):
             "L10 Opp Games": len(last_ten)}
 
 
-@st.cache_data(ttl=300, show_spinner=False)
+@st.cache_data(ttl=120, show_spinner=False)
 def fetch_boxscore(game_id):
     url = f"https://api-web.nhle.com/v1/gamecenter/{game_id}/boxscore"
-    return nhl_request(url, 10).json()
+    box = nhl_request(url, 10).json()
+    if not isinstance(box, dict) or not box.get("awayTeam") or not box.get("homeTeam"):
+        raise ValueError("Invalid GameCenter teams")
+    return box
 
 
 def read_boxscore(game_id):
@@ -603,19 +606,11 @@ if games:
         )
 
     feed = player_feed("paced-v2")
-    if st.button(
+    st.button(
         "Refresh lineups",
-        help="Fetch fresh GameCenter boxscores and rebuild the board's lineup status.",
+        help="Recheck failed games and reuse successful checks for up to two minutes.",
         key="nhl_refresh_lineups",
-    ):
-        last_refresh = st.session_state.get("lineup_refresh_time", 0)
-        if time.monotonic() - last_refresh >= 30 and time.monotonic() >= feed.cooldown:
-            for game_id in schedule_df.loc[schedule_df["Date"] == selected_date, "Game_ID"]:
-                fetch_boxscore.clear(int(game_id))
-            feed.retry_incomplete()
-            st.session_state["lineup_refresh_time"] = time.monotonic()
-        else:
-            st.info("Refresh paused briefly to respect NHL request limits.")
+    )
 
     daily_schedule = schedule_df[
             schedule_df["Date"] == selected_date
@@ -684,7 +679,9 @@ if games:
         except (requests.RequestException, ValueError, AttributeError):
             rosters[team] = {}
     feed_errors = {}
-    for game_id in dict.fromkeys(game_id_map.values()):
+    # Check games near puck drop first. Never flush all games on a manual refresh.
+    early = daily_schedule.loc[daily_schedule["Status"].isin(["PRE", "LIVE", "CRIT"]), "Game_ID"].tolist()
+    for game_id in dict.fromkeys(early + list(game_id_map.values())):
         box, reason = read_boxscore(game_id)
         expected = {team for team, gid in game_id_map.items() if gid == game_id}
         if reason or {box[side]["abbrev"] for side in ("homeTeam", "awayTeam")} != expected:
@@ -693,7 +690,7 @@ if games:
         boxscores_by_id[game_id] = box
     if feed_errors:
         st.warning("GameCenter check failed for " + ", ".join(sorted(feed_errors))
-                   + ". Lineups unknown. Check the lineup audit for details and retry with Refresh lineups.")
+                   + ". Lineups unknown. See the lineup audit for details. Failed checks retry automatically.")
     for index, team in enumerate(active + ended):
         progress.progress(0, text=f"Checking team stats · {index + 1}/{len(slate_teams)}")
         try:
@@ -737,6 +734,16 @@ if games:
                 st.rerun()
         retry_teams()
         st.stop()
+    if feed_errors or (selected_date == today_str and early):
+        next_check = time.monotonic() + (45 if feed_errors else 125)
+        @st.fragment(run_every="10s")
+        def watch_lineups():
+            now = time.monotonic()
+            remaining = max(next_check, feed.cooldown + 2) - now
+            if remaining <= 0:
+                st.rerun()
+            st.caption(f"Next automatic lineup check in {int(remaining) + 1}s · successful checks cached for up to 2 minutes")
+        watch_lineups()
     preview = st.empty()
     for batch, phase in [(active, "Live and upcoming"), (ended, "Completed games")]:
         if not batch:
@@ -1059,7 +1066,7 @@ if games:
         watch_player_data()
     elif missing_stats or missing_logs:
         st.warning(f"NHL data incomplete · {missing_stats} skaters unavailable · "
-                   f"{missing_logs} missing recent shot logs. Use Refresh lineups to retry.")
+                   f"{missing_logs} missing recent shot logs. Rankings are provisional.")
     # Restore original tie order after prioritizing active matchups.
     skaters.sort(key=lambda row: row["Team"])
     if missing_stats and not pending:
@@ -1097,7 +1104,7 @@ if games:
         if pending_lineups:
             st.caption(
                 f"Awaiting GameCenter dressed-skater lists for {pending_lineups} teams. "
-                "Roster candidates are included. Use Refresh lineups to check again; "
+                "Roster candidates are included; "
                 "team details are in the lineup audit."
             )
         with st.expander("🔎 Slate Coverage / Lineup Audit", expanded=bool(missing)):
