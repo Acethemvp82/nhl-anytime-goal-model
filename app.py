@@ -187,7 +187,7 @@ def render_qualifier_performance(scored):
 
 def nhl_request(url, timeout):
     """Reserve capacity alongside background player jobs across all sessions."""
-    feed = player_feed("background-v1")
+    feed = player_feed("paced-v2")
     deadline = time.monotonic() + 10
     while True:
         with feed.lock:
@@ -338,7 +338,6 @@ class PlayerFeed:
     def fetch(self, path, day):
         key = (path, day)
         # Allow normal Retry-After windows to expire without abandoning the queue.
-        deadline = time.monotonic() + (75 if path.endswith("/landing") else 15)
         for attempt in range(3):
             while True:
                 with self.lock:
@@ -349,10 +348,8 @@ class PlayerFeed:
                         return cached[1]
                     delay = max(self.cooldown, self.next_request) - now
                     if delay <= 0:
-                        self.next_request = now + 0.25
+                        self.next_request = now + 0.4
                         break
-                    if now + delay > deadline:
-                        return None
                 time.sleep(delay)
             try:
                 response = requests.get(f"https://api-web.nhle.com/v1/player/{path}", timeout=(3, 6))
@@ -361,7 +358,7 @@ class PlayerFeed:
                     try:
                         seconds = int(retry) if retry.isdigit() else parsedate_to_datetime(retry).timestamp() - time.time()
                     except (ValueError, TypeError, OverflowError):
-                        seconds = 3
+                        seconds = 30
                     with self.lock:
                         self.cooldown = max(self.cooldown, time.monotonic() + max(2, seconds))
                     continue
@@ -584,7 +581,7 @@ if games:
     index=default_index
         )
 
-    feed = player_feed("background-v1")
+    feed = player_feed("paced-v2")
     if st.button(
         "Refresh lineups",
         help="Fetch fresh GameCenter boxscores and rebuild the board's lineup status.",
@@ -1024,7 +1021,11 @@ if games:
             remaining = sum(not job.done() for job in pending)
             if not remaining or (active_pending and all(job.done() for job in active_pending)):
                 st.rerun()
-            st.caption(f"Updating {remaining} player records · ranks and 🔨 picks are provisional.")
+            pause = int(feed.cooldown - time.monotonic())
+            if pause > 0:
+                st.caption(f"NHL requests paused for {pause}s · {remaining} records queued · picks provisional")
+            else:
+                st.caption(f"Updating {remaining} player records · ranks and 🔨 picks are provisional.")
         watch_player_data()
     elif missing_stats or missing_logs:
         st.warning(f"NHL data incomplete · {missing_stats} skaters unavailable · "
