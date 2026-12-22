@@ -185,51 +185,52 @@ def render_qualifier_performance(scored):
     st.caption("Completed games only. Categories overlap; no odds or ROI are inferred.")
 
 
-@st.cache_data(ttl=300)
-def get_nhl_schedule():
-    url = "https://api-web.nhle.com/v1/schedule/now"
-    response = requests.get(url, timeout=15)
-    response.raise_for_status()
-    return response.json()
-@st.cache_data(ttl=21600)
-def get_team_roster(team, season_id=None):
-    """Fetch a roster once per cache window; avoid request storms on 429."""
-    paths = [f"https://api-web.nhle.com/v1/roster/{team}/current"]
-    if season_id:
-        paths.append(f"https://api-web.nhle.com/v1/roster/{team}/{season_id}")
-    last_error = "unavailable"
-    for url in paths:
-        for attempt in range(2):
-            try:
-                response = requests.get(url, timeout=15)
-                if response.status_code == 429:
-                    last_error = "HTTP 429"
-                    # Do not multiply requests while the NHL is rate-limiting.
-                    break
-                if response.status_code >= 500:
-                    last_error = f"HTTP {response.status_code}"
-                    if attempt == 0:
-                        time.sleep(3)
-                        continue
-                    break
-                response.raise_for_status()
-                roster = response.json()
-                if roster.get("forwards") or roster.get("defensemen"):
-                    return roster
-                last_error = "empty roster"
+def nhl_request(url, timeout):
+    """Reserve capacity alongside background player jobs across all sessions."""
+    feed = player_feed("background-v1")
+    deadline = time.monotonic() + 10
+    while True:
+        with feed.lock:
+            now = time.monotonic()
+            delay = max(feed.cooldown, feed.next_request) - now
+            if delay <= 0:
+                feed.next_request = now + 0.35
                 break
-            except (requests.RequestException, ValueError) as exc:
-                last_error = str(exc)
-                if attempt == 0:
-                    time.sleep(3)
-    raise RuntimeError(f"{team}: NHL roster unavailable ({last_error})")
+            if now + delay > deadline:
+                raise requests.RequestException("NHL rate limit cooldown")
+        time.sleep(delay)
+    response = requests.get(url, timeout=timeout)
+    if response.status_code == 429:
+        retry = response.headers.get("Retry-After", "")
+        try:
+            seconds = int(retry) if retry.isdigit() else parsedate_to_datetime(retry).timestamp() - time.time()
+        except (ValueError, TypeError, OverflowError):
+            seconds = 30
+        with feed.lock:
+            feed.cooldown = max(feed.cooldown, time.monotonic() + max(3, seconds))
+    response.raise_for_status()
+    return response
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def get_nhl_schedule():
+    return nhl_request("https://api-web.nhle.com/v1/schedule/now", 12).json()
+
+
+@st.cache_data(ttl=21600, show_spinner=False)
+def get_team_roster(team, season_id=None):
+    roster = nhl_request(f"https://api-web.nhle.com/v1/roster/{team}/current", 10).json()
+    if not (roster.get("forwards") or roster.get("defensemen")):
+        raise ValueError("Empty NHL roster")
+    return roster
+
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def get_recent_opponent_defense(team, season_id, before_date):
     """Completed regular-season team games strictly before the selected slate."""
     url = f"https://api-web.nhle.com/v1/club-schedule-season/{team}/{season_id}"
     try:
-        response = requests.get(url, timeout=12)
+        response = nhl_request(url, timeout=12)
         response.raise_for_status()
         games = response.json().get("games", [])
     except (requests.RequestException, ValueError, AttributeError):
@@ -260,25 +261,23 @@ def get_recent_opponent_defense(team, season_id, before_date):
             "L10 Opp Games": len(last_ten)}
 
 
-@st.cache_data(ttl=300)
-def get_game_data(game_id):
+@st.cache_data(ttl=300, show_spinner=False)
+def fetch_boxscore(game_id):
     url = f"https://api-web.nhle.com/v1/gamecenter/{game_id}/boxscore"
+    return nhl_request(url, 10).json()
 
-    for attempt in range(3):
-        response = requests.get(url, timeout=15)
 
-        if response.status_code == 429:
-            time.sleep(2 * (attempt + 1))
-            continue
+def get_game_data(game_id):
+    try:
+        return fetch_boxscore(int(game_id))
+    except (requests.RequestException, ValueError):
+        return {}
 
-        response.raise_for_status()
-        return response.json()
 
-    return {}
 @st.cache_data(ttl=1800, show_spinner=False)
 def get_club_skaters(team, season, day):
     """A single club request keeps season scoring available during player API outages."""
-    response = requests.get(
+    response = nhl_request(
         f"https://api-web.nhle.com/v1/club-stats/{team}/{season}/2", timeout=(3, 8)
     )
     response.raise_for_status()
@@ -461,7 +460,7 @@ def get_recent_shots(feed, player_id, season_id, before_date, day, current_logs)
 
 @st.cache_data(ttl=1800, show_spinner=False)
 def standings_defense(as_of, season):
-    response = requests.get(f"https://api-web.nhle.com/v1/standings/{as_of}", timeout=(3, 8))
+    response = nhl_request(f"https://api-web.nhle.com/v1/standings/{as_of}", timeout=(3, 8))
     response.raise_for_status()
     rates = {}
     for row in response.json()["standings"]:
@@ -564,7 +563,7 @@ try:
                 "Time": start_time,
                 "Status": game.get("gameState", "")
             })
-except requests.RequestException as e:
+except (requests.RequestException, ValueError) as e:
     st.error(f"Could not load NHL schedule: {e}")
                 
 
@@ -591,8 +590,14 @@ if games:
         help="Fetch fresh GameCenter boxscores and rebuild the board's lineup status.",
         key="nhl_refresh_lineups",
     ):
-        get_game_data.clear()
-        feed.retry_incomplete()
+        last_refresh = st.session_state.get("lineup_refresh_time", 0)
+        if time.monotonic() - last_refresh >= 30 and time.monotonic() >= feed.cooldown:
+            for game_id in schedule_df.loc[schedule_df["Date"] == selected_date, "Game_ID"]:
+                fetch_boxscore.clear(int(game_id))
+            feed.retry_incomplete()
+            st.session_state["lineup_refresh_time"] = time.monotonic()
+        else:
+            st.info("Refresh paused briefly to respect NHL request limits.")
 
     daily_schedule = schedule_df[
             schedule_df["Date"] == selected_date
@@ -623,12 +628,11 @@ if games:
     opp_ga_map = {}
 
 
-    game_data_map = {}
     boxscores_by_id = {}
     goalie_map = {}
     season_start_roster = int(selected_date[:4]) - (int(selected_date[5:7]) < 7)
     season_id_roster = f"{season_start_roster}{season_start_roster + 1}"
-    roster_failures = {}
+    missing_rosters = []
     skaters = []
     finished = {"OFF", "FINAL", "FINAL_OT", "FINAL_SO"}
     done_games = set(daily_schedule.loc[daily_schedule["Status"].isin(finished), "Game_ID"])
@@ -653,18 +657,64 @@ if games:
                    + ". Affected matchups use a neutral rating and have no pick flags.")
     completed = missing_stats = missing_logs = 0
     progress = st.progress(0, text="Loading NHL matchups…")
+    rosters, clubs = {}, {}
+    # Load the whole slate before starting individual player requests.
+    for index, team in enumerate(active + ended):
+        progress.progress(0, text=f"Checking rosters · {index + 1}/{len(slate_teams)}")
+        try:
+            rosters[team] = get_team_roster(team, season_id_roster)
+        except (requests.RequestException, ValueError, AttributeError):
+            rosters[team] = {}
+    for game_id in set(game_id_map.values()):
+        boxscores_by_id[game_id] = get_game_data(game_id)
+    for index, team in enumerate(active + ended):
+        progress.progress(0, text=f"Checking team stats · {index + 1}/{len(slate_teams)}")
+        try:
+            clubs[team] = get_club_skaters(team, season_id_roster, today_str)
+        except (requests.RequestException, ValueError, TypeError, KeyError, AttributeError):
+            clubs[team] = {}
+    # A failed refresh should not discard a verified same-day roster or team summary.
+    backup_key = ("nhl_team_data", today_str, season_id_roster)
+    backup = st.session_state.setdefault(str(backup_key), {})
+    reused = set()
+    for team in slate_teams:
+        for kind, collection in (("roster", rosters), ("stats", clubs)):
+            key = (kind, team)
+            if collection[team]:
+                backup[key] = collection[team]
+            elif key in backup:
+                collection[team] = backup[key]
+                reused.add(team)
+    if reused:
+        st.warning("Using earlier team data from today for " + ", ".join(sorted(reused)))
+    game_data_map = {team: boxscores_by_id[game_id_map[team]] for team in slate_teams}
+    for team, box in game_data_map.items():
+        if rosters[team]:
+            continue
+        side = "awayTeam" if box.get("awayTeam", {}).get("abbrev") == team else "homeTeam"
+        lineup = (box.get("playerByGameStats") or {}).get(side, {})
+        if not (lineup.get("forwards") or lineup.get("defense")):
+            missing_rosters.append(team)
+    missing_clubs = [team for team in slate_teams if not clubs[team]]
+    if missing_rosters or (missing_clubs and feed.cooldown > time.monotonic()):
+        progress.empty()
+        if missing_rosters:
+            st.error("Rankings paused. No roster or dressed lineup for " + ", ".join(sorted(missing_rosters)))
+        else:
+            st.error("Rankings paused. NHL team stats unavailable for " + ", ".join(missing_clubs))
+        st.info("Retrying team data automatically after the NHL cooldown.")
+        retry_at = max(time.monotonic() + 45, feed.cooldown)
+        @st.fragment(run_every="10s")
+        def retry_teams():
+            if time.monotonic() >= max(retry_at, feed.cooldown):
+                st.rerun()
+        retry_teams()
+        st.stop()
     preview = st.empty()
     for batch, phase in [(active, "Live and upcoming"), (ended, "Completed games")]:
         if not batch:
             continue
         progress.progress(completed / len(slate_teams), text=f"{phase} · loading teams and goalies…")
-        # Fetch each game once, then share the boxscore between both teams.
-
-        for team in batch:
-            game_id = game_id_map.get(team)
-            if game_id and game_id not in boxscores_by_id:
-                boxscores_by_id[game_id] = get_game_data(game_id)
-            game_data_map[team] = boxscores_by_id.get(game_id, {})
         # GameCenter starters take priority. Before lineups appear, select the
         # most-used roster goalie as an explicitly UNCONFIRMED proxy.
 
@@ -685,13 +735,7 @@ if games:
                 candidates = game_goalies
                 status = "GameCenter listed (unconfirmed)"
             else:
-                # A failed roster feed must not crash the entire slate.
-                goalie_season_start = int(selected_date[:4]) - (int(selected_date[5:7]) < 7)
-                goalie_season_id = f"{goalie_season_start}{goalie_season_start + 1}"
-                try:
-                    roster = get_team_roster(team, goalie_season_id)
-                except RuntimeError:
-                    roster = {}
+                roster = rosters[team]
                 candidates = roster.get("goalies", [])
                 status = "Roster proxy (unconfirmed)"
 
@@ -726,11 +770,7 @@ if games:
 
 
         for team in batch:
-            try:
-                roster = get_team_roster(team, season_id_roster)
-            except RuntimeError as exc:
-                roster = {}
-                roster_failures[team] = str(exc)
+            roster = rosters[team]
             game_data = game_data_map.get(team, {})
 
             # Get the actual dressed skaters from the GameCenter boxscore
@@ -776,21 +816,12 @@ if games:
                     roster_ids.add(pid)
             # When GameCenter has no dressed lineup, show the roster but flag it
             # as unconfirmed; never silently discard potential starters.
-            if not roster_players and team in roster_failures:
-                st.error(roster_failures[team] + "; rankings incomplete. Retry after NHL API recovers.")
-            if not roster_players:
-                st.warning(
-                    f"{team} is scheduled but roster and GameCenter skaters are unavailable."
-                )
 
             eligible = [
                 p for p in roster_players if p.get("id") is not None
                 and (not dressed_ids or p["id"] in dressed_ids)
             ]
-            try:
-                club = get_club_skaters(team, season_id_roster, today_str)
-            except (requests.RequestException, ValueError, TypeError, KeyError, AttributeError):
-                club = {}
+            club = clubs[team]
             completed += 1
             progress.progress(completed / len(slate_teams), text=f"{phase} · {team}")
             for player in eligible:
@@ -805,7 +836,7 @@ if games:
                         player_stats, recent_shots = job.result()
                     except Exception:
                         logging.exception("NHL player load failed for %s", player_id)
-                    if recent_shots is None:
+                    if player_stats and recent_shots is None:
                         missing_logs += 1
                 else:
                     pending.append(job)
@@ -1626,7 +1657,7 @@ if games:
                         fresh_schedule, set(daily_schedule["Game_ID"]),
                         datetime.now(ZoneInfo("UTC")),
                     )
-                    if all_pregame and not (missing_defense or pending or missing_stats or missing_logs or missing):
+                    if all_pregame and not (reused or missing_defense or pending or missing_stats or missing_logs or missing):
                         payload = {
                             "message": f"Freeze NHL pregame rankings for {selected_date}",
                             "content": base64.b64encode(
