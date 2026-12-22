@@ -267,11 +267,32 @@ def fetch_boxscore(game_id):
     return nhl_request(url, 10).json()
 
 
-def get_game_data(game_id):
+def read_boxscore(game_id):
     try:
-        return fetch_boxscore(int(game_id))
-    except (requests.RequestException, ValueError):
-        return {}
+        box = fetch_boxscore(int(game_id))
+        if not isinstance(box, dict) or box.get("id", int(game_id)) != int(game_id):
+            return {}, "Invalid response"
+        stats = box.get("playerByGameStats") or {}
+        for side in ("awayTeam", "homeTeam"):
+            if not box.get(side, {}).get("abbrev"):
+                return {}, "Invalid team data"
+            group = stats.get(side, {})
+            for key in ("forwards", "defense", "goalies"):
+                players = group.get(key, [])
+                if not isinstance(players, list) or any(not isinstance(p, dict) or not p.get("playerId") for p in players):
+                    return {}, "Invalid player data"
+        return box, ""
+    except requests.RequestException as exc:
+        code = getattr(exc.response, "status_code", None)
+        if code and code >= 400:
+            return {}, f"HTTP {code}"
+        return {}, "Rate limit" if "cooldown" in str(exc) else "Request failed"
+    except (ValueError, TypeError, AttributeError):
+        return {}, "Invalid response"
+
+
+def get_game_data(game_id):
+    return read_boxscore(game_id)[0]
 
 
 @st.cache_data(ttl=1800, show_spinner=False)
@@ -662,8 +683,17 @@ if games:
             rosters[team] = get_team_roster(team, season_id_roster)
         except (requests.RequestException, ValueError, AttributeError):
             rosters[team] = {}
-    for game_id in set(game_id_map.values()):
-        boxscores_by_id[game_id] = get_game_data(game_id)
+    feed_errors = {}
+    for game_id in dict.fromkeys(game_id_map.values()):
+        box, reason = read_boxscore(game_id)
+        expected = {team for team, gid in game_id_map.items() if gid == game_id}
+        if reason or {box[side]["abbrev"] for side in ("homeTeam", "awayTeam")} != expected:
+            feed_errors.update(dict.fromkeys(expected, reason or "Team mismatch"))
+            box = {}
+        boxscores_by_id[game_id] = box
+    if feed_errors:
+        st.warning("GameCenter check failed for " + ", ".join(sorted(feed_errors))
+                   + ". Lineups unknown. Check the lineup audit for details and retry with Refresh lineups.")
     for index, team in enumerate(active + ended):
         progress.progress(0, text=f"Checking team stats · {index + 1}/{len(slate_teams)}")
         try:
@@ -982,7 +1012,7 @@ if games:
                     "Opp Goalie": opp_goalie_name,
                     "Goalie Status": opp_goalie.get("Status", "Unknown"),
                     "Goalie Data": opp_goalie.get("Source", "Neutral fallback (no SV%)"),
-                    "Lineup Status": "Dressed (GameCenter)" if dressed_ids else "Roster Candidate",
+                    "Lineup Status": "Dressed (GameCenter)" if dressed_ids else ("Feed unavailable" if team in feed_errors else "Roster Candidate"),
                     "Position": position,
                     "Stats Source": stat_source,
                     "GP": games_played,
@@ -1045,7 +1075,10 @@ if games:
             skaters_df.groupby("Team")["Lineup Status"].first()
         ).fillna("Missing")
         coverage["Game Time"] = coverage["Team"].map(game_time_map)
+        coverage["Feed error"] = coverage["Team"].map(feed_errors).fillna("")
         def lineup_coverage(row):
+            if row["Feed error"]:
+                return "LINEUP UNKNOWN"
             if row["Skaters"] == 0:
                 return "MISSING"
             if row["Lineup Status"] == "Roster Candidate":
@@ -1058,6 +1091,8 @@ if games:
         missing = coverage.loc[coverage["Skaters"] == 0, "Team"].tolist()
         if missing and not pending:
             st.error("Scheduled teams missing from rankings: " + ", ".join(missing))
+        listed = int(coverage["Lineup Status"].eq("Dressed (GameCenter)").sum())
+        st.caption(f"GameCenter skaters listed for {listed} of {len(coverage)} teams · {len(feed_errors)} teams with feed errors")
         pending_lineups = int(coverage["Lineup Status"].eq("Roster Candidate").sum())
         if pending_lineups:
             st.caption(
@@ -1066,7 +1101,7 @@ if games:
                 "team details are in the lineup audit."
             )
         with st.expander("🔎 Slate Coverage / Lineup Audit", expanded=bool(missing)):
-            st.caption("Roster Candidate means the full roster is shown until GameCenter provides dressed skaters. Dressed (GameCenter) means the game feed identifies the skaters; it is not an independently verified lineup announcement.")
+            st.caption("Feed unavailable means the check failed. Roster Candidate means GameCenter returned no skater list. Both use roster candidates. Dressed (GameCenter) means the game feed identifies the skaters; it is not an independently verified lineup announcement.")
             st.dataframe(coverage, hide_index=True, use_container_width=True)
 
 
@@ -1242,8 +1277,8 @@ if games:
                 st.info("No remaining goal scorer candidates for today's slate.")
                 return
             shortlist["Lineup Check"] = shortlist["Lineup Status"].apply(
-                lambda status: "⚠️ Roster candidate"
-                if status == "Roster Candidate" else "GameCenter dressed"
+                lambda status: "GameCenter dressed" if status == "Dressed (GameCenter)"
+                else "⚠️ Feed unavailable" if status == "Feed unavailable" else "⚠️ Roster candidate"
             )
             shortlist["Goalie Check"] = shortlist["Goalie Data"].apply(
                 lambda source: "⚠️ Neutral fallback"
