@@ -299,7 +299,7 @@ def get_game_data(game_id):
 
 
 @st.cache_data(ttl=1800, show_spinner=False)
-def get_club_skaters(team, season, day):
+def get_club_data(team, season, day):
     """A single club request keeps season scoring available during player API outages."""
     response = nhl_request(
         f"https://api-web.nhle.com/v1/club-stats/{team}/{season}/2", timeout=(3, 8)
@@ -308,7 +308,7 @@ def get_club_skaters(team, season, day):
     payload = response.json()
     if str(payload.get("season")) != season or str(payload.get("gameType")) != "2":
         raise ValueError("Unexpected club season")
-    return {
+    return {str(g["playerId"]): g for g in (payload.get("goalies") or []) if isinstance(g, dict) and g.get("playerId")}, {
         row["playerId"]: row for row in payload["skaters"]
         if row.get("playerId") and (row.get("gamesPlayed") or 0) > 0
         and row.get("goals") is not None and row.get("shots") is not None
@@ -520,48 +520,53 @@ def standings_defense(as_of, season):
     return rates
 
 
-@st.cache_data(ttl=1800)
-def get_goalie_stats(player_id, season_id):
-    """NHL goalie summary for one player/season, or an empty result."""
-    url = "https://api.nhle.com/stats/rest/en/goalie/summary"
-    params = {
-        "cayenneExp": f"seasonId={season_id} and playerId={player_id} and gameTypeId=2",
-        "limit": 100,
-    }
+@st.cache_data(ttl=1800, show_spinner=False)
+def league_goalie_stats(season):
+    response = requests.get("https://api.nhle.com/stats/rest/en/goalie/summary",
+        params={"cayenneExp": f"seasonId={season} and gameTypeId=2", "limit": -1},
+        timeout=(3, 6))
+    response.raise_for_status()
+    rows = response.json()["data"]
+    return {str(g["playerId"]): g for g in rows if g.get("playerId")
+            and str(g.get("seasonId", season)) == str(season)}
+
+
+def goalie_numbers(row, source):
     try:
-        response = requests.get(url, params=params, timeout=15)
-        response.raise_for_status()
-        return response.json()
-    except (requests.RequestException, ValueError):
-        return {"data": []}
-
-
-def goalie_season_numbers(player_id, selected_date):
-    """Use current-season stats, then previous season if unavailable."""
-    season_start = int(selected_date[:4]) - (int(selected_date[5:7]) < 7)
-    for start in (season_start, season_start - 1):
-        season = int(f"{start}{start + 1}")
-        rows = get_goalie_stats(player_id, season).get("data", [])
-        if not rows:
-            continue
-        row = rows[0]
         games = int(row.get("gamesPlayed") or 0)
-        save_pct = row.get("savePct")
-        if games <= 0 or save_pct is None:
-            continue
-        save_pct = float(save_pct)
-        # NHL stats may encode SV% as 0.900 or 90.0.
-        if save_pct > 1:
-            save_pct /= 100
-        if not 0.5 <= save_pct <= 1:
-            continue
-        return {
-            "SV%": save_pct,
-            "GAA": float(row.get("goalsAgainstAverage") or 0),
-            "GP": games,
-            "Source": "Current season SV%" if start == season_start else "Prior season SV%",
-        }
+        pct = next((row[k] for k in ("savePercentage", "savePct", "savePctg", "savePercentageAll")
+                    if row.get(k) is not None), None)
+        if pct is None:
+            shots = float(row["shotsAgainst"])
+            saves = float(row["saves"]) if row.get("saves") is not None else shots - float(row["goalsAgainst"])
+            pct = saves / shots
+        pct = float(str(pct).rstrip("%"))
+        if pct > 1:
+            pct /= 100
+        if games < 1 or not 0.5 <= pct <= 1:
+            return None
+        return {"SV%": pct, "GP": games, "GAA": row.get("goalsAgainstAverage") or 0,
+                "Source": source}
+    except (TypeError, ValueError, KeyError, ZeroDivisionError, OverflowError):
+        return None
+
+
+def goalie_season_numbers(player_id, season, club, summaries):
+    pid = str(player_id)
+    current = goalie_numbers(club.get(pid, {}), "Current season SV%")
+    if current:
+        return current
+    for year, label in [(int(season), "Current season SV%"), (int(season)-10001, "Prior season SV%")]:
+        if year not in summaries:
+            try:
+                summaries[year] = league_goalie_stats(year)
+            except (requests.RequestException, ValueError, AttributeError, KeyError, TypeError):
+                summaries[year] = {}
+        result = goalie_numbers(summaries[year].get(pid, {}), label)
+        if result:
+            return result
     return None
+
 
 def snapshot_is_pregame(schedule, game_ids, now):
     games_by_id = {
@@ -666,6 +671,8 @@ if games:
 
     boxscores_by_id = {}
     goalie_map = {}
+    club_goalies = {}
+    league_goalies = {}
     season_start_roster = int(selected_date[:4]) - (int(selected_date[5:7]) < 7)
     season_id_roster = f"{season_start_roster}{season_start_roster + 1}"
     missing_rosters = []
@@ -717,9 +724,9 @@ if games:
     for index, team in enumerate(active + ended):
         progress.progress(0, text=f"Checking team stats · {index + 1}/{len(slate_teams)}")
         try:
-            clubs[team] = get_club_skaters(team, season_id_roster, today_str)
+            club_goalies[team], clubs[team] = get_club_data(team, season_id_roster, today_str)
         except (requests.RequestException, ValueError, TypeError, KeyError, AttributeError):
-            clubs[team] = {}
+            club_goalies[team], clubs[team] = {}, {}
     # A failed refresh should not discard a verified same-day roster or team summary.
     backup_key = ("nhl_team_data", today_str, season_id_roster)
     backup = st.session_state.setdefault(str(backup_key), {})
@@ -803,14 +810,14 @@ if games:
                 goalie_id = goalie.get("playerId") or goalie.get("id")
                 if not goalie_id:
                     continue
-                stats = goalie_season_numbers(goalie_id, selected_date)
+                stats = goalie_season_numbers(goalie_id, season_id_roster, club_goalies[team], league_goalies)
                 if stats:
                     evaluated.append((stats["GP"], goalie, goalie_id, stats))
             if not evaluated:
                 continue
             # Choose the goalie with the largest relevant-season sample, never
             # call a roster proxy a confirmed starter.
-            _, goalie, goalie_id, stats = max(evaluated, key=lambda item: item[0])
+            _, goalie, goalie_id, stats = max(evaluated, key=lambda item: (item[3]["Source"] == "Current season SV%", item[0]))
             name = goalie.get("name", {})
             name = name.get("default", "") if isinstance(name, dict) else str(name or "")
             if not name:
@@ -1116,6 +1123,13 @@ if games:
             skaters_df.groupby("Team")["Lineup Status"].first()
         ).fillna("Missing")
         coverage["Game Time"] = coverage["Team"].map(game_time_map)
+        coverage["Team goalie"] = coverage["Team"].map(lambda t: goalie_map[t]["Goalie"])
+        coverage["Goalie status"] = coverage["Team"].map(lambda t: goalie_map[t]["Status"])
+        coverage["SV%"] = coverage["Team"].map(lambda t: f'{goalie_map[t]["SV%"]:.3f}' if goalie_map[t]["SV%"] else "—")
+        coverage["Goalie source"] = coverage["Team"].map(lambda t: goalie_map[t]["Source"])
+        rated = sum(bool(g["SV%"]) for g in goalie_map.values())
+        starters = sum(g["Status"] == "GameCenter starter" for g in goalie_map.values())
+        st.caption(f"Goalie SV% available for {rated} of {len(coverage)} teams · {starters} GameCenter starters with stats · see lineup audit")
         coverage["Feed error"] = coverage["Team"].map(feed_errors).fillna("")
         def lineup_coverage(row):
             if row["Feed error"]:
@@ -1321,9 +1335,10 @@ if games:
                 lambda status: "GameCenter dressed" if status == "Dressed (GameCenter)"
                 else "⚠️ Feed unavailable" if status == "Feed unavailable" else "⚠️ Roster candidate"
             )
-            shortlist["Goalie Check"] = shortlist["Goalie Data"].apply(
-                lambda source: "⚠️ Neutral fallback"
-                if str(source).startswith("Neutral fallback") else source
+            shortlist["Goalie Check"] = shortlist.apply(
+                lambda r: "⚠️ Neutral fallback" if str(r["Goalie Data"]).startswith("Neutral")
+                else ("Starter" if r["Goalie Status"] == "GameCenter starter" else "Unconfirmed")
+                + (" · prior SV%" if r["Goalie Data"] == "Prior season SV%" else " · current SV%"), axis=1
             )
             shortlist["Sample Check"] = shortlist["GP"].apply(
                 lambda gp: "⚠️ <10 GP" if pd.notna(gp) and gp < 10
