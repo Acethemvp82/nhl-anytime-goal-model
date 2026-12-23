@@ -438,6 +438,29 @@ def player_feed(loader_version):
     return PlayerFeed()
 
 
+def expire_incomplete(feed, season, slate, day):
+    """Recheck up to eight incomplete records per pass, preserving successful jobs."""
+    with feed.lock:
+        now = time.monotonic()
+        if now < feed.cooldown:
+            return
+        budget = 8
+        for key, (started, job) in list(feed.jobs.items()):
+            if key[1:4] != (season, slate, day) or now - started < 600 or not job.done():
+                continue
+            if not job.cancelled() and not job.exception():
+                stats, shots = job.result()
+                if stats and shots is not None:
+                    continue
+            pid = key[0]
+            for path in (f"{pid}/game-log/{season}/2", f"{pid}/game-log/{int(season)-10001}/2"):
+                feed.responses.pop((path, day), None)
+            del feed.jobs[key]
+            budget -= 1
+            if not budget:
+                break
+
+
 def get_recent_shots(feed, player_id, season_id, before_date, day, current_logs):
     """Use completed regular-season games before the slate, across seasons."""
     logs = []
@@ -744,6 +767,8 @@ if games:
                 st.rerun()
             st.caption(f"Next automatic lineup check in {int(remaining) + 1}s · successful checks cached for up to 2 minutes")
         watch_lineups()
+    expire_incomplete(feed, season_id_roster, selected_date, today_str)
+    gaps = []
     preview = st.empty()
     for batch, phase in [(active, "Live and upcoming"), (ended, "Completed games")]:
         if not batch:
@@ -865,7 +890,8 @@ if games:
                 job = feed.submit(player_id, season_id_roster, selected_date, today_str, row)
                 player_stats = club_player_stats(row, season_id_roster)
                 recent_shots = None
-                if job.done():
+                ready = job.done()
+                if ready:
                     try:
                         player_stats, recent_shots = job.result()
                     except Exception:
@@ -876,10 +902,6 @@ if games:
                     pending.append(job)
                     if batch is active:
                         active_pending.append(job)
-                if not player_stats:
-                    missing_stats += 1
-                    continue
-                recent_shots = recent_shots or {}
                 # GameCenter entries may omit firstName/lastName, but include
                 # name.default; player landing also supplies fullName.
                 def readable_name(value):
@@ -891,6 +913,14 @@ if games:
                 full_name = f"{first_name} {last_name}".strip()
                 if not full_name:
                     full_name = readable_name(player.get("name"))
+                if ready and (not player_stats or recent_shots is None):
+                    gaps.append({"Team": team, "Player": full_name or f"Player ID {player_id}",
+                                 "Lineup": "GameCenter listed" if dressed_ids else "Roster candidate",
+                                 "Issue": "No stats · excluded" if not player_stats else "Recent shots unavailable"})
+                if not player_stats:
+                    missing_stats += 1
+                    continue
+                recent_shots = recent_shots or {}
                 if not full_name:
                     full_name = readable_name(player_stats.get("fullName"))
                 if not full_name:
@@ -1065,12 +1095,16 @@ if games:
                 st.caption(f"Updating {remaining} player records · ranks and 🔨 picks are provisional.")
         watch_player_data()
     elif missing_stats or missing_logs:
-        st.warning(f"NHL data incomplete · {missing_stats} skaters unavailable · "
-                   f"{missing_logs} missing recent shot logs. Rankings are provisional.")
+        listed_gaps = sum(g["Lineup"] == "GameCenter listed" for g in gaps)
+        st.warning(f"Partial rankings · {missing_stats} excluded for missing stats · "
+                   f"{missing_logs} missing shot histories · {listed_gaps} of these players listed by GameCenter. "
+                   "Ranks and picks may change.")
+    if gaps:
+        with st.expander("Player data gaps by team"):
+            st.dataframe(pd.DataFrame(gaps), hide_index=True, use_container_width=True)
+            st.caption("Incomplete records are eligible for retry after 10 minutes on the next board update. Players without NHL history may remain unavailable.")
     # Restore original tie order after prioritizing active matchups.
     skaters.sort(key=lambda row: row["Team"])
-    if missing_stats and not pending:
-        st.error("Partial rankings only. Missing players can change all ranks.")
     if skaters:
         skaters_df = pd.DataFrame(skaters)
         # Audit all scheduled teams before displaying rankings.
