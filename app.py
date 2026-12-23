@@ -531,6 +531,17 @@ def league_goalie_stats(season):
             and str(g.get("seasonId", season)) == str(season)}
 
 
+def played_goalies(goalies, state):
+    if state not in ("LIVE", "CRIT", "FINAL", "OFF"):
+        return []
+    played = []
+    for goalie in goalies:
+        parts = str(goalie.get("toi", "")).split(":")
+        if len(parts) in (2, 3) and all(p.isdigit() for p in parts) and any(int(p) for p in parts):
+            played.append(goalie)
+    return played
+
+
 def goalie_numbers(row, source):
     try:
         games = int(row.get("gamesPlayed") or 0)
@@ -794,7 +805,11 @@ if games:
             side = "awayTeam" if team == game_data.get("awayTeam", {}).get("abbrev") else "homeTeam"
             game_goalies = by_game.get(side, {}).get("goalies", [])
             starter = next((g for g in game_goalies if g.get("starter") is True), None)
-            if starter:
+            played = played_goalies(game_goalies, game_data.get("gameState"))
+            if len(played) == 1 and not starter:
+                candidates = played
+                status = "GameCenter ice time"
+            elif starter:
                 candidates = [starter]
                 status = "GameCenter starter"
             elif game_goalies:
@@ -1024,7 +1039,7 @@ if games:
                     # The goalie is a proxy until GameCenter identifies a starter.
                     goalie_status = opp_goalie.get("Status", "Unknown")
                     goalie_source = opp_goalie.get("Source", "")
-                    if goalie_status != "GameCenter starter":
+                    if goalie_status not in ("GameCenter starter", "GameCenter ice time"):
                         goalie_reliability = 0.35
                     elif goalie_source == "Prior season SV%":
                         goalie_reliability = 0.60
@@ -1129,7 +1144,8 @@ if games:
         coverage["Goalie source"] = coverage["Team"].map(lambda t: goalie_map[t]["Source"])
         rated = sum(bool(g["SV%"]) for g in goalie_map.values())
         starters = sum(g["Status"] == "GameCenter starter" for g in goalie_map.values())
-        st.caption(f"Goalie SV% available for {rated} of {len(coverage)} teams · {starters} GameCenter starters with stats · see lineup audit")
+        observed = sum(g["Status"] == "GameCenter ice time" for g in goalie_map.values())
+        st.caption(f"Goalie SV% available for {rated} of {len(coverage)} teams · {starters} GameCenter starters · {observed} identified by ice time · see lineup audit")
         coverage["Feed error"] = coverage["Team"].map(feed_errors).fillna("")
         def lineup_coverage(row):
             if row["Feed error"]:
@@ -1337,7 +1353,7 @@ if games:
             )
             shortlist["Goalie Check"] = shortlist.apply(
                 lambda r: "⚠️ Neutral fallback" if str(r["Goalie Data"]).startswith("Neutral")
-                else ("Starter" if r["Goalie Status"] == "GameCenter starter" else "Unconfirmed")
+                else {"GameCenter starter": "Starter", "GameCenter ice time": "Played"}.get(r["Goalie Status"], "Unconfirmed")
                 + (" · prior SV%" if r["Goalie Data"] == "Prior season SV%" else " · current SV%"), axis=1
             )
             shortlist["Sample Check"] = shortlist["GP"].apply(
