@@ -1332,10 +1332,10 @@ if games:
             )
             st.dataframe(
                 shortlist[[
-                    "Overall Rank", "Player", "Team", "Hammer", "Longshot", "Goal Threat",
+                    "Overall Rank", "Player", "Team", "Game Time", "Hammer", "Longshot", "Goal Threat",
                     "Goal Match", "Final Anytime", "Bet Tier",
                     "Lineup Check", "Goalie Check", "Sample Check",
-                ]].style
+                ]].rename(columns={"Game Time": "Time (ET)"}).style
                 .map(style_board_navy)
                 .map(style_board_score, subset=[
                     "Goal Threat", "Goal Match", "Final Anytime",
