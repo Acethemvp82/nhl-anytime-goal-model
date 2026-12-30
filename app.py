@@ -127,9 +127,20 @@ def run_goal_monte_carlo(records, slate_date, simulations=10000):
     return pd.DataFrame(results)
 
 
+def skater_position(*codes):
+    labels = {"L": "LW", "R": "RW", "LW": "LW", "RW": "RW", "C": "C", "D": "D"}
+    for code in codes:
+        label = labels.get(str(code).strip().upper())
+        if label:
+            return label
+    return "—"
+
+
 def add_pregame_qualifiers(frame):
     """Preserve recorded flags; derive only for legacy snapshots with sufficient fields."""
     view = frame.copy()
+    if "Pos" not in view:
+        view["Pos"] = view["Position"].map(skater_position) if "Position" in view else "—"
     required = {"Team Rank", "Final Anytime", "Goal Match", "Goalie Match", "L5 S/GP", "Shot Trend"}
     if "Hammer" not in view:
         view["Hammer"] = ""
@@ -856,6 +867,7 @@ if games:
 
             # Get the actual dressed skaters from the GameCenter boxscore
             dressed_ids = set()
+            game_positions = {}
 
             player_by_game = game_data.get("playerByGameStats") or {}
 
@@ -874,6 +886,7 @@ if games:
                     player_id = dressed_player.get("playerId")
                     if player_id is not None:
                         dressed_ids.add(player_id)
+                        game_positions[player_id] = dressed_player.get("position")
 
 
             roster_players = roster.get("forwards", []) + roster.get("defensemen", [])
@@ -906,9 +919,10 @@ if games:
             completed += 1
             progress.progress(completed / len(slate_teams), text=f"{phase} · {team}")
             for player in eligible:
-                position = player.get("positionCode", "")
                 player_id = player["id"]
                 row = club.get(player_id)
+                position = skater_position(game_positions.get(player_id), player.get("positionCode"),
+                                           (row or {}).get("positionCode"))
                 job = feed.submit(player_id, season_id_roster, selected_date, today_str, row)
                 player_stats = club_player_stats(row, season_id_roster)
                 recent_shots = None
@@ -937,7 +951,7 @@ if games:
                     full_name = readable_name(player.get("name"))
                 if ready and (not player_stats or recent_shots is None):
                     gaps.append({"Team": team, "Player": full_name or f"Player ID {player_id}",
-                                 "Lineup": "GameCenter listed" if dressed_ids else "Roster candidate",
+                                 "Pos": position, "Lineup": "GameCenter listed" if dressed_ids else "Roster candidate",
                                  "Issue": "No stats · excluded" if not player_stats else "Recent shots unavailable"})
                 if not player_stats:
                     missing_stats += 1
@@ -1072,7 +1086,7 @@ if games:
                     "Goalie Status": opp_goalie.get("Status", "Unknown"),
                     "Goalie Data": opp_goalie.get("Source", "Neutral fallback (no SV%)"),
                     "Lineup Status": "Dressed (GameCenter)" if dressed_ids else ("Feed unavailable" if team in feed_errors else "Roster Candidate"),
-                    "Position": position,
+                    "Pos": position,
                     "Stats Source": stat_source,
                     "GP": games_played,
                     "G/GP": goals_per_game,
@@ -1099,7 +1113,7 @@ if games:
             )
             with preview.container():
                 st.caption("Live and upcoming preview · full-slate ranks and tracker loading")
-                st.dataframe(early[["Player", "Team", "Goal Threat", "Goal Match", "Final Anytime"]],
+                st.dataframe(early[["Player", "Pos", "Team", "Goal Threat", "Goal Match", "Final Anytime"]],
                              hide_index=True, width="stretch")
 
     progress.empty()
@@ -1273,7 +1287,7 @@ if games:
             if col in skaters_df.columns:
                 skaters_df[col] = skaters_df[col].round(1)
         main_columns = [
-            "Overall Rank", "Game Time", "Team Rank", "Player", "Team", "Hammer", "Longshot",
+            "Overall Rank", "Game Time", "Team Rank", "Player", "Pos", "Team", "Hammer", "Longshot",
             "Goal Threat", "Goal Match", "Final Anytime", "Goalie Match",
             "Bet Tier", "L5 S/GP", "Shot Trend", "Lineup Status",
         ]
@@ -1281,9 +1295,9 @@ if games:
         skaters_df["L10 Opp GA/GP"] = None
         skaters_df["L10 Opp Games"] = None
         advanced_columns = [
-            "Overall Rank", "Team Rank", "Player", "Team", "Opponent",
+            "Overall Rank", "Team Rank", "Player", "Pos", "Team", "Opponent",
             "Game Time", "Goals", "GP", "G/GP", "Shots", "S/GP", "L5 S/GP", "L10 S/GP", "Shot Trend", "Shot Games",
-            "Opp GA/GP", "L10 Opp GA/GP", "L10 Opp Games", "Stats Source", "Position", "Player_ID", "Goalie Status", "Goalie Data",
+            "Opp GA/GP", "L10 Opp GA/GP", "L10 Opp Games", "Stats Source", "Player_ID", "Goalie Status", "Goalie Data",
             "L5 Goals", "L10 Goals", "L5 G/GP", "L10 G/GP",
             "PP Goals", "PP Points", "PP G/GP", "PP P/GP",
             "Goal Threat", "Goal Match", "Goalie Match", "Final Anytime",
@@ -1363,7 +1377,7 @@ if games:
             )
             st.dataframe(
                 shortlist[[
-                    "Overall Rank", "Player", "Team", "Game Time", "Hammer", "Longshot", "Goal Threat",
+                    "Overall Rank", "Player", "Pos", "Team", "Game Time", "Hammer", "Longshot", "Goal Threat",
                     "Goal Match", "Final Anytime", "Bet Tier",
                     "Lineup Check", "Goalie Check", "Sample Check",
                 ]].rename(columns={"Game Time": "Time (ET)"}).style
@@ -1560,7 +1574,11 @@ if games:
                         st.session_state["nhl_sim_signature"] = simulation_signature
                 sim_results = st.session_state.get("nhl_sim_results")
                 if sim_results is not None and st.session_state.get("nhl_sim_signature") == simulation_signature:
-                    sim_sorted = sim_results.sort_values(
+                    # Simulation emits one row per input skater in input order.
+                    sim_sorted = sim_results.copy()
+                    sim_sorted.insert(sim_sorted.columns.get_loc("Player") + 1, "Pos",
+                                      simulation_skaters["Pos"].to_numpy())
+                    sim_sorted = sim_sorted.sort_values(
                         ["Sim Goal %", "Final Anytime"], ascending=[False, False]
                     )
                     sim_sorted = sim_sorted.copy()
@@ -1614,7 +1632,7 @@ if games:
                     )
                 st.dataframe(
                     skaters_df[[
-                        "Player", "Team", "Opponent", "Opp GA/GP",
+                        "Player", "Pos", "Team", "Opponent", "Opp GA/GP",
                         "L10 Opp GA/GP", "L10 Opp Games",
                         "Opp Goalie", "Goalie Status", "Goalie Data",
                         "Stats Source", "Lineup Status",
@@ -1632,7 +1650,7 @@ if games:
         def goal_scorer_display(rows):
             view = rows.copy()
             display_columns = [
-                "Overall Rank", "Team Rank", "Player", "Team", "Actual Goals",
+                "Overall Rank", "Team Rank", "Player", "Pos", "Team", "Actual Goals",
                 "Hammer", "Longshot", "Goal Threat", "Goal Match",
                 "Final Anytime", "Goalie Match", "Bet Tier",
                 "L5 S/GP", "Shot Trend", "Lineup Status", "Model Match",
@@ -1657,6 +1675,7 @@ if games:
                                     "Game_ID": game_id,
                                     "Player_ID": skater.get("playerId"),
                                     "Team": team_abbrev,
+                                    "GamePos": skater.get("position"),
                                     "Actual Goals": goals_scored,
                                 })
             live_tracker = None
@@ -1668,6 +1687,10 @@ if games:
                     skaters_df, on=["Player_ID", "Team"], how="left",
                     indicator=True
                 )
+                live_tracker["Pos"] = [
+                    skater_position(game_pos, roster_pos)
+                    for game_pos, roster_pos in zip(live_tracker["GamePos"], live_tracker["Pos"])
+                ]
                 live_tracker["Model Match"] = live_tracker["_merge"].map({
                     "both": "✅ In Model", "left_only": "❌ Not In Model"
                 }).astype(str)
@@ -1713,7 +1736,7 @@ if games:
         st.subheader("📊 Goal Results / Model Tracking")
         st.caption("Download a pregame snapshot BEFORE puck drop. Upload that same file after the games finish to score the frozen predictions.")
         tracking_cols = [
-            "Date", "Game_ID", "Player_ID", "Player", "Team", "Opponent",
+            "Date", "Game_ID", "Player_ID", "Player", "Pos", "Team", "Opponent",
             "Overall Rank", "Team Rank", "Goal Threat", "Goal Match",
             "Final Anytime", "Bet Tier", "Goalie Match", "Opp Goalie",
             "Goalie Status", "Lineup Status", "Hammer", "Longshot",
@@ -1848,7 +1871,7 @@ if games:
                             )
                     st.dataframe(
                         frozen[[
-                            "Player", "Team", "Overall Rank", "Team Rank",
+                            "Player", "Pos", "Team", "Overall Rank", "Team Rank",
                             "Hammer", "Longshot", "Goal Match", "Goal Threat",
                             "Final Anytime", "Bet Tier", "Actual Goals", "Scored"
                         ]].sort_values("Overall Rank"),
@@ -1941,7 +1964,7 @@ if games:
                                 if len(strong) else "Strong hit rate: N/A"
                             )
                             result_cols = [
-                                "Date", "Player", "Team", "Team Rank", "Overall Rank",
+                                "Date", "Player", "Pos", "Team", "Team Rank", "Overall Rank",
                                 "Hammer", "Longshot", "Goal Match", "Goal Threat",
                                 "Final Anytime", "Bet Tier", "Goalie Match", "Actual Goals", "Scored"
                             ]
