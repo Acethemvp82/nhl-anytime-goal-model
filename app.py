@@ -198,7 +198,7 @@ def render_qualifier_performance(scored):
 
 def nhl_request(url, timeout):
     """Reserve capacity alongside background player jobs across all sessions."""
-    feed = player_feed("paced-v2")
+    feed = player_feed("paced-v3")
     deadline = time.monotonic() + 10
     while True:
         with feed.lock:
@@ -377,6 +377,26 @@ def before_puck_drop(status, box, start):
             and pd.notna(start) and pd.Timestamp.now(tz="UTC") < start)
 
 
+def verified_lineup(feed, gid, team, box, state):
+    # Keep only complete, game-specific skater lists. Never reuse old goals or clocks.
+    key = (int(gid), team)
+    rows = game_skaters(box, team)
+    live = {"LIVE", "CRIT", "FINAL", "OFF", "FINAL_OT", "FINAL_SO"}
+    actual = box.get("gameState") in live
+    with feed.lock:
+        if len(rows) == 18:
+            feed.lineups[key] = (actual, rows)
+            feed.lineups.move_to_end(key)
+            if len(feed.lineups) > 256:
+                feed.lineups.popitem(last=False)
+        prior = feed.lineups.get(key)
+    if rows or not prior or (state in live and not prior[0]):
+        return box, False
+    return {"awayTeam": {"abbrev": team}, "playerByGameStats": {
+        "awayTeam": {"forwards": list(prior[1].values())}
+    }}, True
+
+
 def get_game_data(game_id):
     return read_boxscore(game_id)[0]
 
@@ -417,6 +437,8 @@ class PlayerFeed:
         self.responses = OrderedDict()
         self.next_request = 0
         self.cooldown = 0
+        self.lineups = OrderedDict()
+        self.pause_players_until = 0
 
     def submit(self, player_id, season, slate, today, row):
         # Share work between page refreshes. Invalidate results when club totals change.
@@ -453,9 +475,9 @@ class PlayerFeed:
                     if cached and cached[0] > now:
                         self.responses.move_to_end(key)
                         return cached[1]
-                    delay = max(self.cooldown, self.next_request) - now
+                    delay = max(self.cooldown, self.next_request, self.pause_players_until) - now
                     if delay <= 0:
-                        self.next_request = now + 0.4
+                        self.next_request = now + 0.75
                         break
                 time.sleep(delay)
             try:
@@ -729,7 +751,7 @@ if games:
     index=default_index
         )
 
-    feed = player_feed("paced-v2")
+    feed = player_feed("paced-v3")
     st.button(
         "Refresh lineups",
         help="Recheck failed games and reuse successful checks for up to two minutes.",
@@ -797,25 +819,34 @@ if games:
     progress = st.progress(0, text="Loading NHL matchups…")
     rosters, clubs = {}, {}
     # Load the whole slate before starting individual player requests.
-    for index, team in enumerate(active + ended):
-        progress.progress(0, text=f"Checking rosters · {index + 1}/{len(slate_teams)}")
-        try:
-            rosters[team] = get_team_roster(team, season_id_roster)
-        except (requests.RequestException, ValueError, AttributeError):
-            rosters[team] = {}
     feed_errors = {}
     # Check games near puck drop first. Never flush all games on a manual refresh.
     early = daily_schedule.loc[daily_schedule["Status"].isin(["PRE", "LIVE", "CRIT"]), "Game_ID"].tolist()
-    for game_id in dict.fromkeys(early + list(game_id_map.values())):
+    with feed.lock:
+        known = set(feed.lineups)
+        feed.pause_players_until = time.monotonic() + 15
+    def needs_lineup(gid):
+        return any((int(gid), t) not in known for t in slate_teams if game_id_map[t] == gid)
+    game_order = dict.fromkeys(early + list(game_id_map.values()))
+    for game_id in sorted(game_order, key=lambda gid: not needs_lineup(gid)):
         box, reason = read_boxscore(game_id)
         expected = {team for team, gid in game_id_map.items() if gid == game_id}
         if reason or {box[side]["abbrev"] for side in ("homeTeam", "awayTeam")} != expected:
             feed_errors.update(dict.fromkeys(expected, reason or "Team mismatch"))
             box = {}
         boxscores_by_id[game_id] = box
+        for t in expected:
+            if box:
+                verified_lineup(feed, game_id, t, box, box.get("gameState"))
     if feed_errors:
         st.warning("GameCenter check failed for " + ", ".join(sorted(feed_errors))
-                   + ". Lineups unknown. See the lineup audit for details. Failed checks retry automatically.")
+                   + ". Checking saved game lineups. See the lineup audit for details. Failed checks retry automatically.")
+    for index, team in enumerate(active + ended):
+        progress.progress(0, text=f"Checking rosters · {index + 1}/{len(slate_teams)}")
+        try:
+            rosters[team] = get_team_roster(team, season_id_roster)
+        except (requests.RequestException, ValueError, AttributeError):
+            rosters[team] = {}
     for index, team in enumerate(active + ended):
         progress.progress(0, text=f"Checking team stats · {index + 1}/{len(slate_teams)}")
         try:
@@ -851,13 +882,21 @@ if games:
         st.stop()
     statuses = dict(zip(daily_schedule["Game_ID"], daily_schedule["Status"]))
     lineups, lineup_labels = {}, {}
+    recovered = []
     for team in active + ended:
         gid = game_id_map[team]
         box = game_data_map[team]
         pregame = before_puck_drop(statuses[gid], box, game_starts.get(gid))
+        source, saved = verified_lineup(feed, gid, team, box, statuses[gid])
         lineups[team], lineup_labels[team] = select_lineup(
-            team, rosters[team], box, pregame, season_id_roster, selected_date
+            team, rosters[team], source, pregame, season_id_roster, selected_date
         )
+        if saved:
+            recovered.append(team)
+    if recovered:
+        st.caption("Using previously listed GameCenter skaters for this game: " + ", ".join(recovered))
+    with feed.lock:
+        feed.pause_players_until = time.monotonic() + 2
     projected = {t for t in slate_teams if lineup_labels[t].startswith("Projected")}
     incomplete = [t for t in slate_teams if len(lineups[t]) != 18]
     if incomplete:
@@ -1201,6 +1240,7 @@ if games:
         missing = coverage.loc[coverage["Skaters"] == 0, "Team"].tolist()
         if missing and not pending:
             st.error("Scheduled teams missing from rankings: " + ", ".join(missing))
+        missing_active = sorted(set(missing).intersection(active))
         listed = int(coverage["Lineup Status"].eq("Dressed (GameCenter)").sum())
         st.caption(f"GameCenter skaters listed for {listed} of {len(coverage)} teams · {len(feed_errors)} teams with feed errors")
         if projected:
@@ -1371,6 +1411,9 @@ if games:
                 if latest_states.get(game_id, "").upper() in finished_states
             }
             st.subheader("🎯 Top 5 Goal Scorer Shortlist")
+            if missing_active:
+                st.warning("Top 5 paused until these teams load: " + ", ".join(missing_active))
+                return
             st.caption(
                 "Top five remaining players by the existing Final Anytime ranking. "
                 "Completed games automatically roll off (refreshes every 5 minutes). "
@@ -1433,6 +1476,8 @@ if games:
                 if latest_states.get(game_id, "").upper() in finished_states
             }
             st.subheader("Today's Goal Board")
+            if missing_active:
+                st.warning("Partial slate · ranks cover loaded skaters only. Missing: " + ", ".join(missing_active))
             if not status_refreshed:
                 st.caption("Using last available game statuses while the live feed is unavailable.")
             st.caption("Goal scorer rankings · Scores are model ratings, not goal probabilities · Use the table toolbar to expand; click a column heading to sort")
@@ -1536,6 +1581,8 @@ if games:
         @st.fragment(run_every="5m")
         def render_goal_simulator():
             with st.expander("🎲 View Monte Carlo results", expanded=False):
+                if missing_active:
+                    st.warning("Partial slate · missing teams: " + ", ".join(missing_active))
                 st.caption("Fixed player seeds make results reproducible for each run count. Requires 5 games and 10 shots; missing recent shots use season volume.")
                 st.caption(
                     "Upcoming and in-progress games only. Game status refreshes every five minutes. "
