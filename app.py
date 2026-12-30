@@ -305,6 +305,78 @@ def read_boxscore(game_id):
         return {}, "Invalid response"
 
 
+def game_skaters(box, team):
+    """Return unique GameCenter skaters for one team, excluding goalies."""
+    for side in ("awayTeam", "homeTeam"):
+        if (box.get(side) or {}).get("abbrev") != team:
+            continue
+        stats = (box.get("playerByGameStats") or {}).get(side) or {}
+        players = {}
+        for group in ("forwards", "defense"):
+            for p in stats.get(group, []):
+                pid = p.get("playerId")
+                if isinstance(pid, int) and pid > 0 and p.get("position") != "G":
+                    players[pid] = p
+        return players
+    return {}
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def previous_game(team, season, before_date):
+    data = nhl_request(
+        f"https://api-web.nhle.com/v1/club-schedule-season/{team}/{season}", 10
+    ).json()
+    games = [
+        (g["gameDate"], int(g["id"])) for g in data["games"]
+        if g.get("gameDate") and g["gameDate"] < before_date
+        and g.get("gameType") == 2 and g.get("gameState") in {"OFF", "FINAL", "FINAL_OT", "FINAL_SO"}
+        and team in {(g.get(side) or {}).get("abbrev") for side in ("awayTeam", "homeTeam")}
+    ]
+    return max(games, default=None)
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def completed_box(game_id):
+    box, error = read_boxscore(game_id)
+    if error or box.get("gameState") not in {"OFF", "FINAL", "FINAL_OT", "FINAL_SO"}:
+        raise ValueError("Previous game not verified")
+    return box
+
+
+def select_lineup(team, roster, box, pregame, season, date):
+    current = {p["id"]: p for group in ("forwards", "defensemen")
+               for p in roster.get(group, []) if p.get("id") and p.get("positionCode") != "G"}
+    listed = game_skaters(box, team)
+    if len(listed) > 18:
+        return [], "Check oversized GameCenter list"
+    if listed:
+        players = []
+        for pid, p in listed.items():
+            row = dict(current.get(pid) or p, id=pid)
+            row["positionCode"] = p.get("position") or row.get("positionCode")
+            players.append(row)
+        return players, "Dressed (GameCenter)"
+    if not pregame or not current:
+        return [], "Awaiting GameCenter"
+    try:
+        prior = previous_game(team, season, date)
+        if prior:
+            prior_date, gid = prior
+            last = game_skaters(completed_box(gid), team)
+            if 0 < len(last) <= 18:
+                players = [p for pid, p in current.items() if pid in last]
+                if players:
+                    return players, f"Projected · {prior_date}"
+    except (requests.RequestException, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    return [], "Awaiting verified lineup"
+
+
+def before_puck_drop(status, box, start):
+    return (status in {"FUT", "PRE"} and box.get("gameState", status) in {"FUT", "PRE"}
+            and pd.notna(start) and pd.Timestamp.now(tz="UTC") < start)
+
+
 def get_game_data(game_id):
     return read_boxscore(game_id)[0]
 
@@ -610,6 +682,7 @@ def snapshot_is_pregame(schedule, game_ids, now):
             return False
     return True
 
+game_starts = {}
 games = []
 try:
     schedule_data = get_nhl_schedule()
@@ -621,6 +694,7 @@ try:
             away = game.get("awayTeam", {}).get("abbrev", "TBD")
             home = game.get("homeTeam", {}).get("abbrev", "TBD")
             start_time_utc = game.get("startTimeUTC", "")
+            game_starts[game.get("id")] = pd.to_datetime(start_time_utc, utc=True, errors="coerce")
             if start_time_utc:
                 start_dt = pd.to_datetime(start_time_utc, utc=True).tz_convert(ZoneInfo("America/New_York"))
                 start_time = start_dt.strftime("%-I:%M %p")
@@ -697,7 +771,6 @@ if games:
     league_goalies = {}
     season_start_roster = int(selected_date[:4]) - (int(selected_date[5:7]) < 7)
     season_id_roster = f"{season_start_roster}{season_start_roster + 1}"
-    missing_rosters = []
     skaters = []
     finished = {"OFF", "FINAL", "FINAL_OT", "FINAL_SO"}
     done_games = set(daily_schedule.loc[daily_schedule["Status"].isin(finished), "Game_ID"])
@@ -764,20 +837,10 @@ if games:
     if reused:
         st.warning("Using earlier team data from today for " + ", ".join(sorted(reused)))
     game_data_map = {team: boxscores_by_id[game_id_map[team]] for team in slate_teams}
-    for team, box in game_data_map.items():
-        if rosters[team]:
-            continue
-        side = "awayTeam" if box.get("awayTeam", {}).get("abbrev") == team else "homeTeam"
-        lineup = (box.get("playerByGameStats") or {}).get(side, {})
-        if not (lineup.get("forwards") or lineup.get("defense")):
-            missing_rosters.append(team)
     missing_clubs = [team for team in slate_teams if not clubs[team]]
-    if missing_rosters or (missing_clubs and feed.cooldown > time.monotonic()):
+    if missing_clubs and feed.cooldown > time.monotonic():
         progress.empty()
-        if missing_rosters:
-            st.error("Rankings paused. No roster or dressed lineup for " + ", ".join(sorted(missing_rosters)))
-        else:
-            st.error("Rankings paused. NHL team stats unavailable for " + ", ".join(missing_clubs))
+        st.error("Rankings paused. NHL team stats unavailable for " + ", ".join(missing_clubs))
         st.info("Retrying team data automatically after the NHL cooldown.")
         retry_at = max(time.monotonic() + 45, feed.cooldown)
         @st.fragment(run_every="10s")
@@ -786,13 +849,30 @@ if games:
                 st.rerun()
         retry_teams()
         st.stop()
-    if feed_errors or (selected_date == today_str and early):
+    statuses = dict(zip(daily_schedule["Game_ID"], daily_schedule["Status"]))
+    lineups, lineup_labels = {}, {}
+    for team in active + ended:
+        gid = game_id_map[team]
+        box = game_data_map[team]
+        pregame = before_puck_drop(statuses[gid], box, game_starts.get(gid))
+        lineups[team], lineup_labels[team] = select_lineup(
+            team, rosters[team], box, pregame, season_id_roster, selected_date
+        )
+    projected = {t for t in slate_teams if lineup_labels[t].startswith("Projected")}
+    incomplete = [t for t in slate_teams if len(lineups[t]) != 18]
+    if incomplete:
+        st.warning("Incomplete lineups · only identified skaters included: " +
+                   ", ".join(f"{t} ({len(lineups[t])}/18)" for t in incomplete))
+    if feed_errors or incomplete or projected or (selected_date == today_str and early):
         next_check = time.monotonic() + (45 if feed_errors else 125)
         @st.fragment(run_every="10s")
         def watch_lineups():
             now = time.monotonic()
             remaining = max(next_check, feed.cooldown + 2) - now
-            if remaining <= 0:
+            crossed_start = any(
+                not before_puck_drop("FUT", {}, game_starts.get(game_id_map[t])) for t in projected
+            )
+            if remaining <= 0 or crossed_start:
                 st.rerun()
             st.caption(f"Next automatic lineup check in {int(remaining) + 1}s · successful checks cached for up to 2 minutes")
         watch_lineups()
@@ -862,66 +942,15 @@ if games:
 
 
         for team in batch:
-            roster = rosters[team]
-            game_data = game_data_map.get(team, {})
-
-            # Get the actual dressed skaters from the GameCenter boxscore
-            dressed_ids = set()
-            game_positions = {}
-
-            player_by_game = game_data.get("playerByGameStats") or {}
-
-            away_team = game_data.get("awayTeam", {}).get("abbrev", "")
-            home_team = game_data.get("homeTeam", {}).get("abbrev", "")
-
-            if team == away_team:
-                team_game_stats = player_by_game.get("awayTeam", {})
-            elif team == home_team:
-                team_game_stats = player_by_game.get("homeTeam", {})
-            else:
-                team_game_stats = {}
-
-            for group in ("forwards", "defense"):
-                for dressed_player in team_game_stats.get(group, []):
-                    player_id = dressed_player.get("playerId")
-                    if player_id is not None:
-                        dressed_ids.add(player_id)
-                        game_positions[player_id] = dressed_player.get("position")
-
-
-            roster_players = roster.get("forwards", []) + roster.get("defensemen", [])
-            roster_ids = {p.get("id") for p in roster_players}
-            # Supplement an incomplete roster with dressed skaters from GameCenter.
-            for group in ("forwards", "defense"):
-                for dressed_player in team_game_stats.get(group, []):
-                    pid = dressed_player.get("playerId")
-                    if pid is None or pid in roster_ids:
-                        continue
-                    first = dressed_player.get("firstName", {})
-                    last = dressed_player.get("lastName", {})
-                    first = first.get("default", "") if isinstance(first, dict) else str(first or "")
-                    last = last.get("default", "") if isinstance(last, dict) else str(last or "")
-                    roster_players.append({
-                        "id": pid,
-                        "firstName": {"default": first},
-                        "lastName": {"default": last},
-                        "positionCode": dressed_player.get("position", ""),
-                    })
-                    roster_ids.add(pid)
-            # When GameCenter has no dressed lineup, show the roster but flag it
-            # as unconfirmed; never silently discard potential starters.
-
-            eligible = [
-                p for p in roster_players if p.get("id") is not None
-                and (not dressed_ids or p["id"] in dressed_ids)
-            ]
+            eligible = lineups[team]
+            lineup_status = lineup_labels[team]
             club = clubs[team]
             completed += 1
             progress.progress(completed / len(slate_teams), text=f"{phase} · {team}")
             for player in eligible:
                 player_id = player["id"]
                 row = club.get(player_id)
-                position = skater_position(game_positions.get(player_id), player.get("positionCode"),
+                position = skater_position(player.get("positionCode"),
                                            (row or {}).get("positionCode"))
                 job = feed.submit(player_id, season_id_roster, selected_date, today_str, row)
                 player_stats = club_player_stats(row, season_id_roster)
@@ -951,7 +980,7 @@ if games:
                     full_name = readable_name(player.get("name"))
                 if ready and (not player_stats or recent_shots is None):
                     gaps.append({"Team": team, "Player": full_name or f"Player ID {player_id}",
-                                 "Pos": position, "Lineup": "GameCenter listed" if dressed_ids else "Roster candidate",
+                                 "Pos": position, "Lineup": lineup_status,
                                  "Issue": "No stats · excluded" if not player_stats else "Recent shots unavailable"})
                 if not player_stats:
                     missing_stats += 1
@@ -1085,7 +1114,7 @@ if games:
                     "Opp Goalie": opp_goalie_name,
                     "Goalie Status": opp_goalie.get("Status", "Unknown"),
                     "Goalie Data": opp_goalie.get("Source", "Neutral fallback (no SV%)"),
-                    "Lineup Status": "Dressed (GameCenter)" if dressed_ids else ("Feed unavailable" if team in feed_errors else "Roster Candidate"),
+                    "Lineup Status": lineup_status,
                     "Pos": position,
                     "Stats Source": stat_source,
                     "GP": games_played,
@@ -1113,7 +1142,7 @@ if games:
             )
             with preview.container():
                 st.caption("Live and upcoming preview · full-slate ranks and tracker loading")
-                st.dataframe(early[["Player", "Pos", "Team", "Goal Threat", "Goal Match", "Final Anytime"]],
+                st.dataframe(early[["Player", "Pos", "Team", "Goal Threat", "Goal Match", "Final Anytime", "Lineup Status"]],
                              hide_index=True, width="stretch")
 
     progress.empty()
@@ -1131,7 +1160,7 @@ if games:
                 st.caption(f"Updating {remaining} player records · ranks and 🔨 picks are provisional.")
         watch_player_data()
     elif missing_stats or missing_logs:
-        listed_gaps = sum(g["Lineup"] == "GameCenter listed" for g in gaps)
+        listed_gaps = sum(g["Lineup"] == "Dressed (GameCenter)" for g in gaps)
         st.warning(f"Partial rankings · {missing_stats} excluded for missing stats · "
                    f"{missing_logs} missing shot histories · {listed_gaps} of these players listed by GameCenter. "
                    "Ranks and picks may change.")
@@ -1148,9 +1177,7 @@ if games:
         counts = skaters_df.groupby("Team")["Player_ID"].nunique().rename("Skaters")
         coverage = coverage.join(counts, on="Team")
         coverage["Skaters"] = coverage["Skaters"].fillna(0).astype(int)
-        coverage["Lineup Status"] = coverage["Team"].map(
-            skaters_df.groupby("Team")["Lineup Status"].first()
-        ).fillna("Missing")
+        coverage["Lineup Status"] = coverage["Team"].map(lineup_labels)
         coverage["Game Time"] = coverage["Team"].map(game_time_map)
         coverage["Team goalie"] = coverage["Team"].map(lambda t: goalie_map[t]["Goalie"])
         coverage["Goalie status"] = coverage["Team"].map(lambda t: goalie_map[t]["Status"])
@@ -1162,12 +1189,10 @@ if games:
         st.caption(f"Goalie SV% available for {rated} of {len(coverage)} teams · {starters} GameCenter starters · {observed} identified by ice time · see lineup audit")
         coverage["Feed error"] = coverage["Team"].map(feed_errors).fillna("")
         def lineup_coverage(row):
-            if row["Feed error"]:
-                return "LINEUP UNKNOWN"
             if row["Skaters"] == 0:
                 return "MISSING"
-            if row["Lineup Status"] == "Roster Candidate":
-                return "UNCONFIRMED ROSTER"
+            if row["Team"] in projected:
+                return "PROJECTED"
             if row["Skaters"] == 18:
                 return "18 DRESSED"
             return "VERIFY GAMECENTER COUNT"
@@ -1178,15 +1203,10 @@ if games:
             st.error("Scheduled teams missing from rankings: " + ", ".join(missing))
         listed = int(coverage["Lineup Status"].eq("Dressed (GameCenter)").sum())
         st.caption(f"GameCenter skaters listed for {listed} of {len(coverage)} teams · {len(feed_errors)} teams with feed errors")
-        pending_lineups = int(coverage["Lineup Status"].eq("Roster Candidate").sum())
-        if pending_lineups:
-            st.caption(
-                f"Awaiting GameCenter dressed-skater lists for {pending_lineups} teams. "
-                "Roster candidates are included; "
-                "team details are in the lineup audit."
-            )
+        if projected:
+            st.caption(f"{len(projected)} projected teams · last game’s skaters still on the roster. Scratches and replacements may change.")
         with st.expander("🔎 Slate Coverage / Lineup Audit", expanded=bool(missing)):
-            st.caption("Feed unavailable means the check failed. Roster Candidate means GameCenter returned no skater list. Both use roster candidates. Dressed (GameCenter) means the game feed identifies the skaters; it is not an independently verified lineup announcement.")
+            st.caption("Projected dates identify the previous game. Once play begins, only GameCenter skaters are eligible.")
             st.dataframe(coverage, hide_index=True, use_container_width=True)
 
 
@@ -1303,6 +1323,13 @@ if games:
             "Goal Threat", "Goal Match", "Goalie Match", "Final Anytime",
             "Bet Tier", "Opp Goalie", "Lineup Status",
         ]
+        def check_projected_games(states):
+            if any(states.get(game_id_map[t]) not in ("FUT", "PRE", None)
+                   and statuses.get(game_id_map[t]) in ("FUT", "PRE")
+                   for t in projected):
+                get_nhl_schedule.clear()
+                st.rerun()
+
         def refresh_board_game_states():
             finished = {"OFF", "FINAL", "FINAL_OT", "FINAL_SO"}
             state_key = f"nhl_game_states_{selected_date}"
@@ -1330,6 +1357,7 @@ if games:
                 if states.get(game_id) not in finished:
                     states[game_id] = state
             st.session_state[state_key] = states
+            check_projected_games(fresh)
             return states, len(fresh) == len(states) and bool(states)
 
         @st.fragment(run_every="5m")
@@ -1363,7 +1391,7 @@ if games:
                 return
             shortlist["Lineup Check"] = shortlist["Lineup Status"].apply(
                 lambda status: "GameCenter dressed" if status == "Dressed (GameCenter)"
-                else "⚠️ Feed unavailable" if status == "Feed unavailable" else "⚠️ Roster candidate"
+                else status
             )
             shortlist["Goalie Check"] = shortlist.apply(
                 lambda r: "⚠️ Neutral fallback" if str(r["Goalie Data"]).startswith("Neutral")
@@ -1526,6 +1554,7 @@ if games:
                     st.warning("Game status is unavailable. The simulator will retry on refresh.")
                     return
 
+                check_projected_games(latest_states)
                 active_states = {"FUT", "PRE", "LIVE", "CRIT"}
                 active_game_ids = {
                     game_id for game_id in game_id_map.values()
@@ -1788,7 +1817,7 @@ if games:
                         fresh_schedule, set(daily_schedule["Game_ID"]),
                         datetime.now(ZoneInfo("UTC")),
                     )
-                    if all_pregame and not (reused or missing_defense or pending or missing_stats or missing_logs or missing):
+                    if all_pregame and not (incomplete or reused or missing_defense or pending or missing_stats or missing_logs or missing):
                         payload = {
                             "message": f"Freeze NHL pregame rankings for {selected_date}",
                             "content": base64.b64encode(
