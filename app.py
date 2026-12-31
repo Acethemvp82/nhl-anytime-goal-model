@@ -1568,6 +1568,12 @@ if games:
                     }, na_rep="—"),
                     use_container_width=True,
                     hide_index=True,
+                    key="nhl_goal_board_player_pos_team_v2",
+                    column_order=main_columns,
+                    column_config={
+                        "Pos": st.column_config.TextColumn("Pos", width="small"),
+                        "Team": st.column_config.TextColumn("Team", width="small"),
+                    },
                 )
         render_active_goal_board()
         st.divider()
