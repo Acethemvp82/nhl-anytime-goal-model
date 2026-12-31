@@ -1347,7 +1347,7 @@ if games:
             if col in skaters_df.columns:
                 skaters_df[col] = skaters_df[col].round(1)
         main_columns = [
-            "Overall Rank", "Game Time", "Team Rank", "Player", "Team", "Pos", "Hammer", "Longshot",
+            "Overall Rank", "Game Time", "Team Rank", "Player", "Pos", "Team", "Hammer", "Longshot",
             "Goal Threat", "Goal Match", "Final Anytime", "Goalie Match",
             "Bet Tier", "L5 S/GP", "Shot Trend", "Lineup Status",
         ]
